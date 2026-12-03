@@ -295,12 +295,16 @@ export function Home({ onLock }: HomeProps) {
     // Best-effort scan for received transfer notes (#196) before reading the
     // balance, so discovered notes are included. Swallowed if the transfer
     // node is unreachable — the shielded balance still reflects local notes.
+    // The scan stores a note only once its leaf is on-chain (#1767), so a
+    // verified-but-unsettled output can no longer inflate the balance or brick
+    // the next spend; the leaf check runs against this screen's network.
     try {
       const boxSecret = deriveBoxKeypair(wallet.secretKey).secretKey
       await scanForNotes(
         wallet.shieldedAddress,
         boxSecret,
-        Buffer.from(wallet.spendPrivkey).toString("hex")
+        Buffer.from(wallet.spendPrivkey).toString("hex"),
+        getConnection(network)
       )
     } catch {
       // transfer node down / no scan endpoint — ignore

@@ -655,10 +655,13 @@ async function backgroundScan(
   if (scanInFlight || !session) return
   scanInFlight = true
   try {
+    // The leaf-membership gate (#1767) runs against the mainnet archival RPC,
+    // the default network and the chain private swaps settle on.
     await scanForNotes(
       addr,
       session.wallet.boxSecretKey,
-      Buffer.from(session.wallet.spendPrivkey).toString("hex")
+      Buffer.from(session.wallet.spendPrivkey).toString("hex"),
+      new Connection(PRIVATE_SWAP_RPC_URL, "confirmed")
     )
   } catch {
     // node down / no scan endpoint — the local balance still stands

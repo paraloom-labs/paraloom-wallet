@@ -2,8 +2,20 @@
 // decrypt every delivered ciphertext with this wallet's box secret, and store
 // the notes that decrypt as spendable. Failed decrypts are silent. Shielded
 // balance then reflects received transfer notes, not just local deposits.
+//
+// #1767: the feed records a note as soon as its proof verifies, BEFORE on-chain
+// settlement — so a verified-but-unsettled output is indistinguishable, by
+// decryption and commitment recomputation alone, from a real one (the attacker
+// controls both compared fields). Storing it inflates the balance with a
+// phantom and bricks every spend at ensureLeafIndex until it is cleaned — and
+// the cleaner never runs on the Home path. A discovered note is therefore
+// stored only if its commitment is a member of the on-chain v3 leaf set
+// (fetchV3Leaves): the leaf exists iff the transact settled. A note skipped
+// here is NOT recorded as known, so the next scan retries it — an honest note
+// whose leaf is not indexed yet (or whose rebuild failed) is delayed, never
+// lost; a phantom is never stored at all.
 
-import { PublicKey } from "@solana/web3.js"
+import { type Connection, PublicKey } from "@solana/web3.js"
 import {
   assetIdForMint,
   NATIVE_ASSET_HEX,
@@ -14,6 +26,7 @@ import {
 import { TRANSACT_INGRESS_URL } from "./constants"
 import { tryDecryptNote } from "./noteCrypto"
 import { addDiscoveredNote, getNotes } from "./notes"
+import { fetchV3Leaves } from "./transact"
 
 interface DeliveredNote {
   output_commitment: string
@@ -91,10 +104,17 @@ async function verifiedMint(
 // spend key: it inflated the balance and, because it can never be found in the
 // on-chain tree, bricked every subsequent transfer. We now recompute the
 // commitment ourselves and store the note only if it matches.
+//
+// `connection` is the chain the scan feed reflects (the caller's selected
+// network). It is used for exactly one thing: the on-chain leaf-membership
+// gate (#1767) below. The leaf set is rebuilt at most once per scan, and only
+// when a candidate has passed every local check — the common scan, with no new
+// notes, pays nothing for it.
 export async function scanForNotes(
   account: string,
   boxSecretKey: Uint8Array,
-  spendPrivkeyHex: string
+  spendPrivkeyHex: string,
+  connection: Connection
 ): Promise<number> {
   const res = await fetch(`${TRANSACT_INGRESS_URL}/transact/scan`)
   if (!res.ok) {
@@ -106,6 +126,32 @@ export async function scanForNotes(
     (await getNotes(account)).map((n) => n.commitment).filter(Boolean) as string[]
   )
   const spendPubHex = await v3NotePubkey(spendPrivkeyHex)
+
+  // On-chain leaf index by commitment, rebuilt lazily from the program's event
+  // logs the first time a candidate needs it (#1767). Each leaf carries its
+  // own index (fetchV3Leaves sorts by it and asserts contiguity), so a stored
+  // note carries its index and the spend path need not rebuild the tree to
+  // locate it.
+  //
+  // A rebuild failure leaves an EMPTY map, not a retry: fail closed for this
+  // scan (every candidate is skipped and retried on the next scan) instead of
+  // paying a full-history rebuild per candidate or storing an unverified note.
+  let leafIndexByCommitment: Map<string, number> | null = null
+  const onchainLeafIndex = async (
+    commitment: string
+  ): Promise<number | undefined> => {
+    if (leafIndexByCommitment === null) {
+      try {
+        const leaves = await fetchV3Leaves(connection)
+        leafIndexByCommitment = new Map(
+          leaves.map((l) => [l.commitmentHex, l.index] as [string, number])
+        )
+      } catch {
+        leafIndexByCommitment = new Map()
+      }
+    }
+    return leafIndexByCommitment.get(commitment)
+  }
 
   let found = 0
   for (const d of delivered) {
@@ -137,6 +183,18 @@ export async function scanForNotes(
     if (mint === REJECT) {
       continue
     }
+    // #1767: the commitment check above is necessary but not sufficient — the
+    // attacker controls both compared fields, so a verified-but-unsettled
+    // transact output passes it. The leaf must exist on-chain: only settlement
+    // appends it to the tree, so a commitment with no leaf is a phantom (or a
+    // just-settled note the tree has not indexed yet). Skip it this scan; it
+    // is not added to `known`, so the next scan retries it and an honest note
+    // lands as soon as its leaf is indexed. Never store what we could not
+    // verify, and never let one candidate's rebuild abort the rest of the feed.
+    const leafIndex = await onchainLeafIndex(d.output_commitment)
+    if (leafIndex === undefined) {
+      continue
+    }
     await addDiscoveredNote(account, {
       amount: note.amount.toString(),
       blinding: note.blindingHex,
@@ -146,6 +204,7 @@ export async function scanForNotes(
       createdAt: Date.now(),
       spent: false,
       commitment: d.output_commitment,
+      leafIndex,
       source: "transfer"
     })
     // Track it here too: the same commitment can appear twice in one response,

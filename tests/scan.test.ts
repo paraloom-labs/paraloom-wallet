@@ -5,6 +5,14 @@
 // — recompute the commitment under OUR spend key and drop the note unless it
 // matches the leaf it was delivered with.
 //
+// #1767 closes the hole #196 leaves open: the attacker controls BOTH compared
+// fields, so a verified-but-unsettled transact output passes the recomputation
+// too. The store gate is therefore on-chain leaf membership — a note is stored
+// only if its commitment is in the rebuilt v3 leaf set. These tests pin that
+// gate: the mocked `fetchV3Leaves` serves a test-controlled leaf list, and
+// `respondWith` settles every delivered note by default (the honest case),
+// so a test that wants an unsettled note opts out explicitly.
+//
 // Every rejection path here is a silent `continue`, and that is correct: a
 // stranger's note and a crafted note both have to look like "nothing for you".
 // It also means a regression is silent — the balance is simply wrong, and
@@ -17,7 +25,7 @@
 // a mismatch drops the note — and not Poseidon itself. A test that the real
 // hash is correct would need the prover artifacts.
 
-import { PublicKey } from "@solana/web3.js"
+import { type Connection, PublicKey } from "@solana/web3.js"
 import { encryptNote } from "~lib/paraloom/noteCrypto"
 import {
   getNotes,
@@ -87,6 +95,24 @@ vi.mock("~lib/prover", () => ({
   v3NotePubkey,
   assetIdForMint,
   NATIVE_ASSET_HEX: "00".repeat(32)
+}))
+
+// The on-chain leaf set the mocked fetchV3Leaves serves, in append order —
+// array position is the leaf index, as in the real rebuild. Tests control it
+// through `respondWith` (which settles every delivered note by default) and
+// `settle` (which settles individual commitments).
+const { fetchV3Leaves, onchainLeaves } = vi.hoisted(() => {
+  const onchainLeaves: string[] = []
+  return {
+    onchainLeaves,
+    fetchV3Leaves: vi.fn(async () =>
+      onchainLeaves.map((commitmentHex, index) => ({ commitmentHex, index }))
+    )
+  }
+})
+
+vi.mock("~lib/paraloom/transact", () => ({
+  fetchV3Leaves
 }))
 
 const ACCOUNT = "paraloom1" + "11".repeat(64)
@@ -180,7 +206,31 @@ function splNote(amount: bigint, mint: string | null = MINT_HEX, assetIdHex = MI
   }
 }
 
-function respondWith(delivered: unknown[], ok = true, status = 200) {
+/**
+ * Settle individual commitments: put them in the on-chain leaf set the mocked
+ * fetchV3Leaves serves. Used for mixed settled/unsettled feeds, where
+ * `respondWith` is told not to settle everything.
+ */
+function settle(...commitments: string[]) {
+  for (const c of commitments) {
+    if (!onchainLeaves.includes(c)) onchainLeaves.push(c)
+  }
+}
+
+function respondWith(
+  delivered: unknown[],
+  ok = true,
+  status = 200,
+  // Settle every delivered note by default: the honest case. Pass false and
+  // settle explicitly when the test needs an unsettled note (#1767).
+  settleDelivered = true
+) {
+  if (settleDelivered) {
+    for (const d of delivered) {
+      const c = (d as { output_commitment?: unknown }).output_commitment
+      if (typeof c === "string") settle(c)
+    }
+  }
   const fetchMock = vi.fn(async () => ({
     ok,
     status,
@@ -190,11 +240,17 @@ function respondWith(delivered: unknown[], ok = true, status = 200) {
   return fetchMock
 }
 
-const scan = () => scanForNotes(ACCOUNT, ourBox.secretKey, SPEND_PRIVKEY)
+// The scan needs a chain connection for the leaf-membership gate (#1767); the
+// mocked fetchV3Leaves ignores it, so any object stands in.
+const fakeConnection = {} as unknown as Connection
+const scan = () =>
+  scanForNotes(ACCOUNT, ourBox.secretKey, SPEND_PRIVKEY, fakeConnection)
 
 beforeEach(() => {
   installFakeChrome()
   ourBox = nacl.box.keyPair()
+  onchainLeaves.length = 0
+  fetchV3Leaves.mockClear()
   v3NoteCommitment.mockClear()
   v3NoteCommitmentAsset.mockClear()
   v3NotePubkey.mockClear()
@@ -264,6 +320,117 @@ describe("phantom note rejection (#196)", () => {
     respondWith([phantom(1n), honest(100n), phantom(2n), honest(200n)])
     expect(await scan()).toBe(2)
     expect(await shieldedBalance(ACCOUNT)).toBe(300n)
+  })
+})
+
+describe("verified-but-unsettled notes (#1767)", () => {
+  it("drops a note that verifies but has no on-chain leaf", async () => {
+    // The #1767 attack: the ciphertext decrypts, the recomputed commitment
+    // matches (the attacker controls both compared fields), the mint binds —
+    // and the transact was never settled, so no leaf exists. #196's checks all
+    // pass; only the leaf set can tell it from a real note. Storing it would
+    // inflate the balance and brick every spend at ensureLeafIndex.
+    respondWith([honest(1_000_000n)], true, 200, false)
+    expect(await scan()).toBe(0)
+    expect(await getNotes(ACCOUNT)).toEqual([])
+    expect(await shieldedBalance(ACCOUNT)).toBe(0n)
+  })
+
+  it("stores only the settled note in a mixed feed", async () => {
+    const settled = honest(100n)
+    const unsettled = honest(1_000_000n)
+    respondWith([unsettled, settled], true, 200, false)
+    settle(settled.output_commitment)
+
+    expect(await scan()).toBe(1)
+    expect(await shieldedBalance(ACCOUNT)).toBe(100n)
+  })
+
+  it("keeps scanning after an unverified note", async () => {
+    // Order matters: the phantom comes first in the feed, and a throw or an
+    // early return there would drop the real note behind it.
+    const unsettled = honest(1_000_000n)
+    const settled = honest(100n)
+    respondWith([unsettled, settled], true, 200, false)
+    settle(settled.output_commitment)
+
+    expect(await scan()).toBe(1)
+    expect(await shieldedBalance(ACCOUNT)).toBe(100n)
+  })
+
+  it("stores the note once its leaf lands, on a later scan", async () => {
+    // The self-heal: a skipped note is never recorded as known, so the next
+    // scan retries it. An honest note whose leaf was not indexed yet is
+    // delayed, never lost — this is what makes failing closed safe.
+    const note = honest(100n)
+    respondWith([note], true, 200, false)
+    expect(await scan()).toBe(0)
+    expect(await getNotes(ACCOUNT)).toEqual([])
+
+    settle(note.output_commitment)
+    expect(await scan()).toBe(1)
+    expect(await shieldedBalance(ACCOUNT)).toBe(100n)
+  })
+
+  it("records the leaf index on the stored note", async () => {
+    // Each leaf carries its own index, so the spend path need not rebuild the
+    // tree to locate a note the scan already verified.
+    const first = honest(100n)
+    const second = honest(200n)
+    respondWith([first, second])
+    // `respondWith` settles in delivery order, so the second note sits at
+    // index 1.
+    await scan()
+
+    const notes = await getNotes(ACCOUNT)
+    expect(notes).toHaveLength(2)
+    expect(notes.find((n) => n.amount === "100")?.leafIndex).toBe(0)
+    expect(notes.find((n) => n.amount === "200")?.leafIndex).toBe(1)
+  })
+
+  it("rebuilds the leaf set once per scan, not once per candidate", async () => {
+    respondWith([honest(100n), honest(200n), honest(300n)])
+    expect(await scan()).toBe(3)
+    expect(fetchV3Leaves).toHaveBeenCalledTimes(1)
+  })
+
+  it("does not rebuild the tree when the feed has no new candidates", async () => {
+    // The expensive check runs only when a candidate has passed every local
+    // check. An empty feed — and a feed of already-known notes — must not pay
+    // for a full-history rebuild on every Home open.
+    respondWith([])
+    expect(await scan()).toBe(0)
+    expect(fetchV3Leaves).not.toHaveBeenCalled()
+
+    respondWith([honest(100n)])
+    expect(await scan()).toBe(1)
+    expect(fetchV3Leaves).toHaveBeenCalledTimes(1)
+
+    respondWith([honest(100n)])
+    expect(await scan()).toBe(0)
+    expect(fetchV3Leaves).toHaveBeenCalledTimes(1)
+  })
+
+  it("fails closed when the leaf rebuild throws, and heals on retry", async () => {
+    // RPC down or pruned history: store nothing this scan, and do not let the
+    // failure abort the scan or surface as a balance. The note is retried on
+    // the next scan, so the outage costs a delay, not a loss — and never a
+    // phantom.
+    respondWith([honest(100n)])
+    fetchV3Leaves.mockRejectedValueOnce(new Error("rpc down"))
+    expect(await scan()).toBe(0)
+    expect(await getNotes(ACCOUNT)).toEqual([])
+    expect(await shieldedBalance(ACCOUNT)).toBe(0n)
+
+    expect(await scan()).toBe(1)
+    expect(await shieldedBalance(ACCOUNT)).toBe(100n)
+  })
+
+  it("drops an unsettled SPL note the same way", async () => {
+    respondWith([splNote(500n)], true, 200, false)
+    expect(await scan()).toBe(0)
+    expect(await shieldedTokenBalances(ACCOUNT)).toEqual({})
+    expect(await shieldedBalance(ACCOUNT)).toBe(0n)
   })
 })
 

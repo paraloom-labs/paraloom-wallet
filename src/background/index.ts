@@ -162,24 +162,50 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Popup-only messages are refused outright when they arrive from a page.
   // Without this the approval screen is decorative: a script on any injected
   // origin approves its own connection and reads the visitor's shielded
-  // balance with no interaction.
+  // balance with no interaction. This refusal is synchronous and touches no
+  // session state, so it stays ahead of the auto-lock gate below.
   if (POPUP_ONLY_TYPES.has(message.type) && !isFromPopup(sender)) {
     sendResponse({ success: false, error: "not permitted" })
     return false
   }
 
+  // Every branch below answers asynchronously now (the gate awaits storage
+  // first), so the channel must stay open even for the branches that used to
+  // answer synchronously.
+  void dispatchMessage(message, sender, sendResponse)
+  return true
+})
+
+// #1769: `maybeAutoLock()` used to run only fire-and-forget — `void` at the
+// top level and from the 1-minute alarm — and no `onMessage` handler awaited
+// it. When the MV3 service worker respawns because a message arrived, a
+// handler could win the race against the lock check and `loadSession()` could
+// succeed even though the idle time already exceeded the auto-lock threshold,
+// serving one more round of requests from an idle-past-threshold wallet.
+// Await the check at the top of the dispatch, before any handler runs, so no
+// request is served past the threshold. The check itself is unchanged: it
+// no-ops while locked, holds off while a swap is genuinely in flight, and
+// only locks + clears the session once the threshold is actually passed.
+// (`message` stays `any`, as the `onMessage` listener itself types it.)
+async function dispatchMessage(
+  message: any,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: any) => void
+): Promise<void> {
+  await maybeAutoLock()
+
   // Popup messages
   if (message.type === "ACTIVITY") {
     void recordActivity(Date.now())
     sendResponse({ success: true })
-    return false
+    return
   }
 
   if (message.type === "GET_WALLET_STATE") {
     isWalletLocked().then((locked) => {
       sendResponse({ locked })
     })
-    return true
+    return
   }
 
   if (message.type === "LOCK_WALLET") {
@@ -187,7 +213,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     Promise.all([setLockState(true), clearSession()]).then(() => {
       sendResponse({ success: true })
     })
-    return true
+    return
   }
 
   // ── dApp API messages (from content script) ──
@@ -196,7 +222,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleConnect(sender).then(sendResponse).catch((err) => {
       sendResponse({ success: false, error: err.message })
     })
-    return true
+    return
   }
 
   if (message.type === "DISCONNECT_WALLET") {
@@ -210,7 +236,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       connectedOrigin = null
     }
     sendResponse({ success: true })
-    return false
+    return
   }
 
   // ── Connection-approval messages (from the popup) ──
@@ -222,7 +248,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .get("pendingConn")
       .then((r) => sendResponse((r.pendingConn as { id: number; origin: string } | undefined) ?? null))
       .catch(() => sendResponse(null))
-    return true
+    return
   }
 
   if (message.type === "APPROVE_CONNECTION") {
@@ -246,7 +272,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ success: true })
       })
       .catch(() => sendResponse({ success: true }))
-    return true
+    return
   }
 
   if (message.type === "REJECT_CONNECTION") {
@@ -255,7 +281,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       pendingConnection.resolve(false)
     }
     sendResponse({ success: true })
-    return false
+    return
   }
 
   // ── Swap-approval messages (from the popup only) ──
@@ -266,7 +292,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ? { id: pendingSwap.id, origin: pendingSwap.origin, params: pendingSwap.params }
         : null
     )
-    return false
+    return
   }
 
   if (message.type === "APPROVE_SWAP") {
@@ -274,7 +300,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       pendingSwap.resolve(true)
     }
     sendResponse({ success: true })
-    return false
+    return
   }
 
   if (message.type === "REJECT_SWAP") {
@@ -282,14 +308,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       pendingSwap.resolve(false)
     }
     sendResponse({ success: true })
-    return false
+    return
   }
 
   if (message.type === "GET_ADDRESS") {
     handleGetAddress(sender).then(sendResponse).catch(() => {
       sendResponse({ address: null })
     })
-    return true
+    return
   }
 
   if (message.type === "IS_CONNECTED") {
@@ -305,7 +331,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ connected, locked })
       })
       .catch(() => sendResponse({ connected: false, locked: false }))
-    return true
+    return
   }
 
   // A connected dapp asks us to surface the wallet's OWN unlock screen so the
@@ -321,28 +347,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ success: true, locked })
       })
       .catch((err) => sendResponse({ success: false, error: err.message }))
-    return true
+    return
   }
 
   if (message.type === "GET_PUBLIC_ADDRESS") {
     handlePublicAddress(sender).then(sendResponse).catch(() => {
       sendResponse({ address: null })
     })
-    return true
+    return
   }
 
   if (message.type === "GET_SHIELDED_BALANCE") {
     handleShieldedBalance(sender).then(sendResponse).catch(() => {
       sendResponse({ lamports: null })
     })
-    return true
+    return
   }
 
   if (message.type === "GET_SHIELDED_TOKEN_BALANCES") {
     handleShieldedTokenBalances(sender).then(sendResponse).catch(() => {
       sendResponse({ balances: {} })
     })
-    return true
+    return
   }
 
   if (message.type === "SIGN_MESSAGE") {
@@ -360,7 +386,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           .catch((err) => sendResponse({ success: false, error: err.message }))
       })
       .catch((err) => sendResponse({ success: false, error: err.message }))
-    return true
+    return
   }
 
   if (message.type === "SEND_PRIVATE_TRANSFER") {
@@ -372,7 +398,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           .catch((err) => sendResponse({ success: false, error: err.message }))
       })
       .catch((err) => sendResponse({ success: false, error: err.message }))
-    return true
+    return
   }
 
   if (message.type === "PRIVATE_SWAP") {
@@ -389,7 +415,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ success: true, pending: true })
       })
       .catch((err) => sendResponse({ success: false, error: err.message }))
-    return true
+    return
   }
 
   if (message.type === "GET_SWAP_STATUS") {
@@ -402,7 +428,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           .catch(() => sendResponse(null))
       })
       .catch(() => sendResponse(null))
-    return true
+    return
   }
 
   // Complete any earlier swap whose withdraw settled but whose swap leg never
@@ -427,11 +453,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ success: true, recovered: recovered + reshielded })
       })
       .catch((err) => sendResponse({ success: false, error: err.message }))
-    return true
+    return
   }
 
-  return false
-})
+  // Unknown message type: the listener used to return false here with no
+  // response. It now always returns true (every branch answers asynchronously
+  // after the gate), so an unanswered message would hang the sender — answer
+  // explicitly instead.
+  sendResponse({ success: false, error: "unknown message type" })
+}
 
 async function handleConnect(sender: chrome.runtime.MessageSender) {
   // sender.origin is the origin of the page that called window.paraloom.connect

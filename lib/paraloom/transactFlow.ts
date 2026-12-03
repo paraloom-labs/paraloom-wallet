@@ -346,6 +346,22 @@ export async function spendV3(
   // on-chain — corrupting the balance in both directions with no self-healing
   // path (paraloom-core#792). The signal is the first output commitment landing
   // in the tree; a withdraw caller supplies a cheaper recipient-funded check.
+  // Persist the change note immediately after its creation, before submitting the transact.
+  // This ensures the blinding is saved regardless of settlement success.
+  if (change > 0n) {
+    await addNote(shieldedAddress, {
+      amount: change.toString(),
+      blinding: changeBlind,
+      assetId: assetIdHex,
+      mint: isSpl ? inputs[0].mint : undefined,
+      signature: "",
+      createdAt: Date.now(),
+      spent: false,
+      source: "transfer",
+      commitment: await noteCommitment(change, ownPubHex, changeBlind)
+    })
+  }
+
   const settleCommitmentHex = await noteCommitment(
     outputs[0].amount,
     outputs[0].pubkeyHex,
@@ -356,31 +372,11 @@ export async function spendV3(
     : await confirmSettledByTree(connection, settleCommitmentHex)
 
   if (settled) {
-    // Mark inputs spent and record the change note locally. Deliberately WITHOUT
-    // a leaf index: the index can only be predicted from a pre-settlement tree
-    // snapshot, and any deposit or transact that lands in the prove+ingress
-    // window shifts the real slot. A wrong index was persisted and then trusted
-    // forever by ensureLeafIndex, so the change output built a membership path to
-    // the wrong slot and became permanently unspendable. Storing only the
-    // commitment forces ensureLeafIndex to locate the note by commitment against
-    // a fresh rebuild at spend time, which is authoritative. (Deposit notes keep
-    // their index because it comes from the on-chain event and never moves.)
+    // Mark inputs spent.
     for (const note of inputs) {
       await markNoteSpentByIdentity(shieldedAddress, note)
     }
-    if (change > 0n) {
-      await addNote(shieldedAddress, {
-        amount: change.toString(),
-        blinding: changeBlind,
-        assetId: assetIdHex,
-        mint: isSpl ? inputs[0].mint : undefined,
-        signature: "",
-        createdAt: Date.now(),
-        spent: false,
-        source: "transfer",
-        commitment: await noteCommitment(change, ownPubHex, changeBlind)
-      })
-    }
+    // The change note is already added above.
   }
 
   return { requestId, changeLamports: change, settled }

@@ -447,9 +447,15 @@ async function handleConnect(sender: chrome.runtime.MessageSender) {
     throw new Error("No wallet found")
   }
 
-  const succeed = () => {
+  // `record` marks whether this connect counts as user activity for the
+  // auto-lock timer. Unlocking in the popup or approving in the popup is a
+  // genuine user gesture, so it refreshes the idle clock — but a silent
+  // reconnect by an already-approved origin on an unlocked wallet is not:
+  // otherwise the origin can poll connect() faster than the auto-lock
+  // interval and keep the seed in session storage indefinitely (#1768).
+  const succeed = (record = true) => {
     connectedOrigin = origin
-    void recordActivity(Date.now())
+    if (record) void recordActivity(Date.now())
     return {
       success: true,
       data: {
@@ -463,8 +469,9 @@ async function handleConnect(sender: chrome.runtime.MessageSender) {
   const locked = await isWalletLocked()
 
   // Trusted site that's already unlocked → reconnect silently (Phantom-style).
+  // Deliberately no activity refresh: the reconnect is ambient, not a gesture.
   if (alreadyApproved && !locked) {
-    return succeed()
+    return succeed(false)
   }
 
   // Trusted site but locked → only needs an unlock, no approval prompt.

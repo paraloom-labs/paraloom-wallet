@@ -22,7 +22,7 @@ import { NATIVE_ASSET_HEX } from "~lib/prover"
 import { addressBoxPubHex } from "~lib/crypto/keyManagement"
 import { isValidShieldedAddress } from "~lib/crypto/addressChecksum"
 import { scanForNotes } from "~lib/paraloom/scan"
-import { dismissSwapOutput, listSwapOutputs, type SwapOutput } from "~lib/paraloom/swapOutputs"
+import { dismissSwapOutput, isDismissibleSwapOutput, listSwapOutputs, type SwapOutput } from "~lib/paraloom/swapOutputs"
 import { recoverReshields } from "~lib/paraloom/reshieldRecovery"
 import { reconcileSwapOutputs } from "~lib/paraloom/swapReconcile"
 import { fetchPrices, SOL_MINT, type TokenPrice } from "~lib/paraloom/prices"
@@ -134,6 +134,10 @@ export function Home({ onLock }: HomeProps) {
     signature: string
     explorerUrl: string
     createdAt: number
+    // True only once the row's funds are positively accounted for (re-shielded
+    // back into the pool). A pending row that is not dismissible still holds the
+    // only fresh-address key that can recover its funds, so Dismiss is hidden.
+    dismissible: boolean
   } | null>(null)
   const [showWithdrawModal, setShowWithdrawModal] = useState(false)
   const [withdrawAddress, setWithdrawAddress] = useState("")
@@ -345,13 +349,15 @@ export function Home({ onLock }: HomeProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wallet, network])
 
-  // Clear a stale "pending" swap row the reconciler could not account for. The
-  // funds are already safe (re-shielded into the pool, or the input note was
-  // never spent), so this only removes the misleading Activity entry.
+  // Clear a swap row whose funds the wallet has positively accounted for
+  // (re-shielded back into the pool). dismissSwapOutput refuses any other row,
+  // so a pending row whose funds are unaccounted for can never lose its
+  // fresh-address key — the only copy that can recover funds at that address —
+  // to a tap. A refused dismiss leaves the row and the detail sheet in place.
   async function dismissActivity() {
     if (!activityDetail || activityDetail.kind !== "buy") return
     const addr = activityDetail.address
-    await dismissSwapOutput(addr)
+    if (!(await dismissSwapOutput(addr))) return
     setSwapOutputs((prev) => prev.filter((o) => o.freshAddress !== addr))
     setActivityDetail(null)
   }
@@ -972,7 +978,8 @@ export function Home({ onLock }: HomeProps) {
                                     address: s.freshAddress,
                                     signature: s.swapSignature || "",
                                     explorerUrl: `https://solscan.io/account/${s.freshAddress}`,
-                                    createdAt: s.createdAt
+                                    createdAt: s.createdAt,
+                                    dismissible: isDismissibleSwapOutput(s)
                                   })
                                 }
                               >
@@ -1047,7 +1054,8 @@ export function Home({ onLock }: HomeProps) {
                                   address: "",
                                   signature: n.signature,
                                   explorerUrl: `https://explorer.solana.com/tx/${n.signature}?cluster=${network}`,
-                                  createdAt: n.createdAt
+                                  createdAt: n.createdAt,
+                                  dismissible: false
                                 })
                               }
                             >
@@ -1179,8 +1187,9 @@ export function Home({ onLock }: HomeProps) {
 
                   {activityDetail.kind === "buy" && activityDetail.pending && (
                     <p className="detail-note">
-                      Still pending after a while? Your funds are safe in your shielded
-                      balance. Dismissing only clears this row.
+                      {activityDetail.dismissible
+                        ? "This swap's funds are back in your shielded balance. Dismissing only clears this row."
+                        : "This swap hasn't been confirmed yet, so the wallet can't tell where the funds are. This row holds the only key that can recover them, so it can't be dismissed until the swap is confirmed — check back after the next reconciliation."}
                     </p>
                   )}
 
@@ -1193,7 +1202,9 @@ export function Home({ onLock }: HomeProps) {
                     >
                       View on {activityDetail.kind === "buy" ? "Solscan" : "Explorer"}
                     </a>
-                    {activityDetail.kind === "buy" && activityDetail.pending ? (
+                    {activityDetail.kind === "buy" &&
+                    activityDetail.pending &&
+                    activityDetail.dismissible ? (
                       <button className="detail-btn danger" onClick={dismissActivity}>
                         Dismiss
                       </button>

@@ -44,13 +44,28 @@ export async function listSwapOutputs(): Promise<SwapOutput[]> {
   return (stored[KEY] as SwapOutput[]) ?? []
 }
 
-// Drop a swap row by its fresh address. Used to clear a stale "pending" row the
-// reconciler could not positively account for — the funds are already safe (the
-// swap either re-shielded into the pool or its input note was never spent), so
-// this only removes the misleading Activity entry, never any money.
-export async function dismissSwapOutput(freshAddress: string): Promise<void> {
+// A row is safe to dismiss only once its funds are positively accounted for.
+// `reshieldRecovered` is set (reshieldRecovery.ts) only after the re-shielded
+// note has been persisted into the shielded store, so the fresh-address key is
+// no longer the only copy of anything recoverable. Every other row — in-flight,
+// landed-but-not-reshielded, or left "unresolved" by the reconciler — may still
+// hold funds at the fresh address that only this row's key can move, so
+// dismissing it would permanently strand those funds.
+export function isDismissibleSwapOutput(o: SwapOutput): boolean {
+  return o.reshieldRecovered === true
+}
+
+// Drop a swap row by its fresh address. Refuses (returns false, row untouched)
+// unless the row is dismissible: the row is the only store of the fresh-address
+// secret key, and deleting it while the reconciler has not positively accounted
+// for the funds would permanently destroy the only recovery path for whatever
+// sits at the fresh address. Returns true only when the row was removed.
+export async function dismissSwapOutput(freshAddress: string): Promise<boolean> {
   const stored = await chrome.storage.local.get(KEY)
   const current = (stored[KEY] as SwapOutput[]) ?? []
+  const row = current.find((o) => o.freshAddress === freshAddress)
+  if (!row || !isDismissibleSwapOutput(row)) return false
   const next = current.filter((o) => o.freshAddress !== freshAddress)
   await chrome.storage.local.set({ [KEY]: next })
+  return true
 }

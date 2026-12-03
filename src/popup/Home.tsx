@@ -434,9 +434,11 @@ export function Home({ onLock }: HomeProps) {
       const before = await getSolBalance(conn, targetBytes)
       // Circuit v3 (#350): a withdraw is a transact with ext_amount < 0; the
       // proof binds the destination and the quorum settles it. spendV3 marks the
-      // inputs spent and books any change note ONLY once settlement is confirmed
-      // — the recipient balance rising above `before` — so a failed settlement
-      // never hides still-spendable funds (paraloom-core#792).
+      // inputs spent ONLY once settlement is confirmed — the recipient balance
+      // rising above `before` — so a failed settlement never hides
+      // still-spendable funds (paraloom-core#792). The change note is booked
+      // before submission instead (paraloom-core#1765), so a false-negative
+      // confirmation cannot lose the change blinding.
       const { requestId, settled } = await spendV3(
         conn,
         wallet.shieldedAddress,
@@ -515,9 +517,10 @@ export function Home({ onLock }: HomeProps) {
     try {
       // No external recipient balance to watch for a shielded transfer, so
       // spendV3 confirms settlement by watching the output commitment land in the
-      // tree, and marks the inputs spent (and books change) only then — a failed
-      // settlement leaves the notes spendable instead of hiding them
-      // (paraloom-core#792).
+      // tree, and marks the inputs spent only then — a failed settlement leaves
+      // the notes spendable instead of hiding them (paraloom-core#792). The
+      // change note is booked before submission (paraloom-core#1765), so a
+      // false-negative confirmation cannot lose the change blinding.
       const { requestId, settled } = await spendV3(
         getConnection(network),
         wallet.shieldedAddress,

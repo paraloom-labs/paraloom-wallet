@@ -166,9 +166,18 @@ export interface SpendResult {
   /// Change returned to the wallet, if any (recorded as a new local note).
   changeLamports: bigint
   /// Whether the spend was confirmed settled on-chain. When false, the inputs
-  /// were deliberately left unspent and no change note was booked, so the spend
-  /// can be retried safely (paraloom-core#792).
+  /// were deliberately left unspent so the spend can be retried safely
+  /// (paraloom-core#792) — but the change note is already booked (see below),
+  /// so a false-negative confirmation cannot lose the change blinding
+  /// (paraloom-core#1765).
   settled: boolean
+  /// The change note's blinding, on every path (empty when there is no change).
+  /// Returned so a caller can recover the change even if the local note store
+  /// is lost; the blinding is also persisted with the note before submission.
+  changeBlinding: string
+  /// The change note's commitment, on every path (empty when there is no
+  /// change). Present in the on-chain tree iff the transact settled.
+  changeCommitment: string
 }
 
 export interface SpendOptions {
@@ -327,6 +336,39 @@ export async function spendV3(
     [outputs[0], outputs[1]] as never
   )
 
+  // Book the change note BEFORE submitting the transact (paraloom-core#1765).
+  // The change commitment is computed up front, so the note — with its
+  // blinding — is durable before anything that can time out. Previously the
+  // note was written only inside `if (settled)` below, so when the transact
+  // settled on-chain but the settlement confirmation failed (a false negative
+  // from quorum/RPC lag or a polling timeout), the blinding was discarded and
+  // the change was recoverable only through the node's in-memory scan feed.
+  // Persisted deliberately WITHOUT a leaf index (same shape as the settled-path
+  // note below used to have, and as depositV3's on-submit persist): the index
+  // can only be predicted from a pre-settlement tree snapshot, and any deposit
+  // or transact landing in the prove+ingress window shifts the real slot.
+  // Storing only the commitment forces ensureLeafIndex to locate the note by
+  // commitment against a fresh rebuild at spend time, which is authoritative.
+  // If the transact never settles, the note's commitment never lands in the
+  // tree and dropPhantomNotes prunes it on the next swap (120s grace); if it
+  // did settle, the note is real and spendable. Written after proveTransact so
+  // a proof failure leaves no phantom behind.
+  const changeCommitmentHex =
+    change > 0n ? await noteCommitment(change, ownPubHex, changeBlind) : ""
+  if (change > 0n) {
+    await addNote(shieldedAddress, {
+      amount: change.toString(),
+      blinding: changeBlind,
+      assetId: assetIdHex,
+      mint: isSpl ? inputs[0].mint : undefined,
+      signature: "",
+      createdAt: Date.now(),
+      spent: false,
+      source: "transfer",
+      commitment: changeCommitmentHex
+    })
+  }
+
   const { requestId } = await submitTransact(
     rootHex,
     extAmount,
@@ -337,51 +379,61 @@ export async function spendV3(
     mintHex
   )
 
-  // Wait until the spend actually settles before touching local bookkeeping.
+  // Wait until the spend actually settles before marking the inputs spent.
   // submitTransact only returns a queue ticket — the ingress accepts the request
   // before the proof is verified and the quorum settles it, so a HTTP 200 is not
-  // a settlement. Marking the inputs spent (or booking the change) on acceptance
-  // meant that when settlement then failed, the wallet hid real, still-spendable
-  // funds as spent and showed a change note whose commitment never landed
-  // on-chain — corrupting the balance in both directions with no self-healing
-  // path (paraloom-core#792). The signal is the first output commitment landing
+  // a settlement. Marking the inputs spent on acceptance meant that when
+  // settlement then failed, the wallet hid real, still-spendable funds as spent
+  // (paraloom-core#792). The change note is already booked (above), so only the
+  // spent-marking waits here. The signal is the first output commitment landing
   // in the tree; a withdraw caller supplies a cheaper recipient-funded check.
   const settleCommitmentHex = await noteCommitment(
     outputs[0].amount,
     outputs[0].pubkeyHex,
     outputs[0].blindingHex
   )
-  const settled = opts.confirmSettled
+  let settled = opts.confirmSettled
     ? await opts.confirmSettled()
     : await confirmSettledByTree(connection, settleCommitmentHex)
 
-  if (settled) {
-    // Mark inputs spent and record the change note locally. Deliberately WITHOUT
-    // a leaf index: the index can only be predicted from a pre-settlement tree
-    // snapshot, and any deposit or transact that lands in the prove+ingress
-    // window shifts the real slot. A wrong index was persisted and then trusted
-    // forever by ensureLeafIndex, so the change output built a membership path to
-    // the wrong slot and became permanently unspendable. Storing only the
-    // commitment forces ensureLeafIndex to locate the note by commitment against
-    // a fresh rebuild at spend time, which is authoritative. (Deposit notes keep
-    // their index because it comes from the on-chain event and never moves.)
-    for (const note of inputs) {
-      await markNoteSpentByIdentity(shieldedAddress, note)
-    }
-    if (change > 0n) {
-      await addNote(shieldedAddress, {
-        amount: change.toString(),
-        blinding: changeBlind,
-        assetId: assetIdHex,
-        mint: isSpl ? inputs[0].mint : undefined,
-        signature: "",
-        createdAt: Date.now(),
-        spent: false,
-        source: "transfer",
-        commitment: await noteCommitment(change, ownPubHex, changeBlind)
-      })
+  if (!settled) {
+    // Reconcile against the on-chain tree before declaring the spend unsettled
+    // (paraloom-core#1765). The confirmation above can report false even though
+    // the transact landed — a slow quorum, a lagging RPC, a polling window that
+    // expired between the last tick and the landing — and on that path the inputs
+    // would stay `spent: false` forever: every re-spend builds a proof over an
+    // already-consumed nullifier and fails at ingress, with no resync to fix it.
+    // Settlement is atomic — the transact instruction records the input
+    // nullifiers and appends both output commitments together — so one fresh
+    // tree rebuild is the authoritative re-derivation: if the output commitment
+    // is present, the nullifiers were consumed and the inputs are truly spent.
+    // A rebuild failure is not a settlement verdict (same conservatism as
+    // dropPhantomNotes): leave the inputs unspent and let the caller retry.
+    try {
+      const leaves = await fetchV3Leaves(connection)
+      if (leaves.some((l) => l.commitmentHex === settleCommitmentHex)) {
+        settled = true
+      }
+    } catch {
+      // Transient RPC error mid-rebuild — the spend stays unconfirmed.
     }
   }
 
-  return { requestId, changeLamports: change, settled }
+  if (settled) {
+    // Mark inputs spent. The change note was already persisted before submission
+    // (above, deliberately without a leaf index — see there for why an index
+    // must never be predicted); do NOT add it again, or the balance counts the
+    // change twice.
+    for (const note of inputs) {
+      await markNoteSpentByIdentity(shieldedAddress, note)
+    }
+  }
+
+  return {
+    requestId,
+    changeLamports: change,
+    settled,
+    changeBlinding: change > 0n ? changeBlind : "",
+    changeCommitment: changeCommitmentHex
+  }
 }

@@ -10,7 +10,7 @@ interface SwapParams {
 }
 
 interface SwapApproveProps {
-  id: number
+  id: string
   origin: string
   params: SwapParams
   onResolved: () => void
@@ -58,7 +58,15 @@ export function SwapApprove({ id, origin, params, onResolved }: SwapApproveProps
   async function decide(approved: boolean) {
     if (status !== "idle") return
     setStatus(approved ? "approved" : "rejected")
-    await sendMessage({ type: approved ? "APPROVE_SWAP" : "REJECT_SWAP", id })
+    // Echo the origin and the exact params this window displayed: the
+    // background only approves when they match the pending request, so a stale
+    // window from an earlier worker cannot approve a different swap (#1775).
+    await sendMessage({
+      type: approved ? "APPROVE_SWAP" : "REJECT_SWAP",
+      id,
+      origin,
+      params
+    })
     // The swap runs in the background after approval; the window just closes.
     setTimeout(() => {
       window.close()

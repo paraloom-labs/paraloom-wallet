@@ -10,7 +10,7 @@ import { SwapApprove } from "~src/popup/SwapApprove"
 import { Unlock } from "~src/popup/Unlock"
 
 interface PendingSwap {
-  id: number
+  id: string
   origin: string
   params: {
     outputMint: string
@@ -31,7 +31,7 @@ function Popup() {
   const [hasWallet, setHasWallet] = useState(false)
   const [locked, setLocked] = useState(true)
   const [loading, setLoading] = useState(true)
-  const [pending, setPending] = useState<{ id: number; origin: string } | null>(null)
+  const [pending, setPending] = useState<{ id: string; origin: string } | null>(null)
   const [pendingSwap, setPendingSwap] = useState<PendingSwap | null>(null)
 
   useEffect(() => {
@@ -78,22 +78,22 @@ function Popup() {
     // first unlocked render already carries it — otherwise Home flashes for one
     // frame between unlock and the pending lookup. (A connection request is only
     // actionable once unlocked.)
-    let p: { id: number; origin: string } | null = null
+    let p: { id: string; origin: string } | null = null
     let ps: PendingSwap | null = null
     if (wallet && !isLocked) {
       const pRaw = (await sendMessage({ type: "GET_PENDING_CONNECTION" })) as unknown
-      // Only a real pending request (with a numeric id) counts — never an error
-      // object like { success:false, error:"not permitted" }, which would render
-      // the approval screen with an undefined id.
+      // Only a real pending request (with a string UUID id) counts — never an
+      // error object like { success:false, error:"not permitted" }, which would
+      // render the approval screen with an undefined id.
       p =
-        pRaw && typeof (pRaw as { id?: unknown }).id === "number"
-          ? (pRaw as { id: number; origin: string })
+        pRaw && typeof (pRaw as { id?: unknown }).id === "string"
+          ? (pRaw as { id: string; origin: string })
           : null
       // A pending swap only matters when there's no connection to approve first.
       if (!p) {
         const psRaw = (await sendMessage({ type: "GET_PENDING_SWAP" })) as unknown
         ps =
-          psRaw && typeof (psRaw as { id?: unknown }).id === "number"
+          psRaw && typeof (psRaw as { id?: unknown }).id === "string"
             ? (psRaw as PendingSwap)
             : null
       }

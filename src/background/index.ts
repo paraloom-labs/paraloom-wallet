@@ -21,6 +21,11 @@ import {
 import { persistReshieldedNote, recoverReshields } from "~lib/paraloom/reshieldRecovery"
 import { reconcileSwapOutputs } from "~lib/paraloom/swapReconcile"
 import { assetIdForMint, NATIVE_ASSET_HEX } from "~lib/prover"
+import {
+  connectionApprovalMatches,
+  newApprovalId,
+  swapApprovalMatches
+} from "~src/background/approvalBinding"
 
 // Private swaps are mainnet-only (Jupiter liquidity) and rebuilding the v3 tree
 // needs an archival RPC, so the swap always runs against the node's archival
@@ -87,10 +92,12 @@ void maybeAutoLock()
 
 // A connection request awaiting the user's explicit approval in the popup
 // (Phantom-style). At most one is outstanding at a time.
+// The id is a UUID (see approvalBinding.ts): a per-worker counter restarts at
+// 1 on every MV3 worker respawn, so a stale window could approve a different
+// request that reused the same id (#1775).
 let pendingConnection:
-  | { id: number; origin: string; resolve: (approved: boolean) => void }
+  | { id: string; origin: string; resolve: (approved: boolean) => void }
   | null = null
-let connectionIdCounter = 0
 
 // A private-swap request awaiting the user's explicit per-request approval in
 // the popup. A swap SPENDS shielded funds, so it must never proceed on the
@@ -113,13 +120,12 @@ interface SwapRequestParams {
 }
 let pendingSwap:
   | {
-      id: number
+      id: string
       origin: string
       params: SwapRequestParams
       resolve: (approved: boolean) => void
     }
   | null = null
-let swapIdCounter = 0
 
 
 // Message types the popup UI is the only legitimate sender of. A page relayed
@@ -220,7 +226,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // the worker was recycled after the request was registered.
     chrome.storage.session
       .get("pendingConn")
-      .then((r) => sendResponse((r.pendingConn as { id: number; origin: string } | undefined) ?? null))
+      .then((r) => sendResponse((r.pendingConn as { id: string; origin: string } | undefined) ?? null))
       .catch(() => sendResponse(null))
     return true
   }
@@ -231,11 +237,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // in-memory pendingConnection + held response) were evicted mid-wait. The
     // page confirms the connection by polling isConnected(), which reads this
     // durable approval — no reliance on a held response surviving the wait.
+    // The popup echoes the origin it displayed: a stale window from an earlier
+    // worker (different UUID, or a different origin reusing the request) must
+    // not approve the current pending request (#1775).
     chrome.storage.session
       .get("pendingConn")
       .then(async (r) => {
-        const pc = r.pendingConn as { id: number; origin: string } | undefined
-        if (pc && pc.id === message.id) {
+        const pc = r.pendingConn as { id: string; origin: string } | undefined
+        if (connectionApprovalMatches(pc, message)) {
           connectedOrigin = pc.origin
           await addApprovedOrigin(pc.origin)
           await chrome.storage.session.remove("pendingConn").catch(() => {})
@@ -270,7 +279,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "APPROVE_SWAP") {
-    if (pendingSwap && pendingSwap.id === message.id) {
+    // The popup echoes the origin and the exact params it displayed: a stale
+    // window from an earlier worker must not approve a different request that
+    // happens to be pending now (#1775).
+    if (swapApprovalMatches(pendingSwap, message)) {
       pendingSwap.resolve(true)
     }
     sendResponse({ success: true })
@@ -495,7 +507,7 @@ async function handleConnect(sender: chrome.runtime.MessageSender) {
 // rejects it in the popup (or the timeout elapses → treated as a rejection).
 function requestApproval(origin: string, timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const id = ++connectionIdCounter
+    const id = newApprovalId()
     const clearPersisted = () =>
       void chrome.storage.session.remove("pendingConn").catch(() => {})
     const timer = setTimeout(() => {
@@ -711,7 +723,7 @@ function requestSwapApproval(
   timeoutMs: number
 ): Promise<boolean> {
   return new Promise((resolve) => {
-    const id = ++swapIdCounter
+    const id = newApprovalId()
     const timer = setTimeout(() => {
       if (pendingSwap?.id === id) {
         pendingSwap = null

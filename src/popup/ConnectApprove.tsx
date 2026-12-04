@@ -2,7 +2,7 @@ import { useState } from "react"
 import logoImg from "data-base64:~/../assets/icon.png"
 
 interface ConnectApproveProps {
-  id: number
+  id: string
   origin: string
   onResolved: () => void
 }
@@ -25,9 +25,13 @@ export function ConnectApprove({ id, origin, onResolved }: ConnectApproveProps) 
     if (status !== "idle") return
     setStatus(approved ? "connected" : "rejected")
 
+    // Echo the origin this window displayed: the background only approves
+    // when it matches the pending request, so a stale window from an earlier
+    // worker cannot approve a different origin (#1775).
     await sendMessage({
       type: approved ? "APPROVE_CONNECTION" : "REJECT_CONNECTION",
-      id
+      id,
+      origin
     })
 
     // Hold the confirmation screen briefly so the transition reads as

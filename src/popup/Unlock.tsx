@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
   decryptWallet,
   decryptSeedPhrase,
@@ -11,6 +11,11 @@ import {
   migrateWalletToScrypt,
   setLockState
 } from "~lib/storage/secure"
+import {
+  clearUnlockLockout,
+  getUnlockLockout,
+  setUnlockLockout
+} from "~lib/storage/unlockLockout"
 import { saveSession } from "~lib/storage/session"
 import { useWalletStore } from "~lib/store/walletStore"
 import type { Account } from "~lib/store/walletStore"
@@ -29,12 +34,47 @@ export function Unlock({ onUnlock }: UnlockProps) {
   const [loading, setLoading] = useState(false)
   const [attempts, setAttempts] = useState(0)
   const [lockedUntil, setLockedUntil] = useState(0)
+  // Ticking clock while locked out: the remaining-seconds display and the
+  // re-enable both need a re-render when the deadline passes, and the old
+  // `setTimeout` that did this died with the popup on close.
+  const [now, setNow] = useState(() => Date.now())
   const { unlock, setSeedPhrase, addAccount } = useWalletStore()
 
-  const isLockedOut = Date.now() < lockedUntil
+  // Restore the persisted brute-force state: reopening the popup remounts
+  // this component, so without this the counter and lockout reset to zero.
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      const persisted = await getUnlockLockout()
+      if (cancelled) return
+      if (persisted.lockedUntil > Date.now()) {
+        setAttempts(persisted.attempts)
+        setLockedUntil(persisted.lockedUntil)
+        setError(
+          `Too many attempts. Try again in ${Math.ceil((persisted.lockedUntil - Date.now()) / 1000)}s`
+        )
+      } else if (persisted.attempts > 0 || persisted.lockedUntil > 0) {
+        // Expired lockout (or stale counter): start clean.
+        await clearUnlockLockout()
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const isLockedOut = now < lockedUntil
   const remainingSeconds = isLockedOut
-    ? Math.ceil((lockedUntil - Date.now()) / 1000)
+    ? Math.ceil((lockedUntil - now) / 1000)
     : 0
+
+  // Tick once a second only while locked out so the countdown and the
+  // unlock button update when the deadline passes without a remount.
+  useEffect(() => {
+    if (!isLockedOut) return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [isLockedOut])
 
   async function handleUnlock() {
     if (isLockedOut) return
@@ -85,7 +125,11 @@ export function Unlock({ onUnlock }: UnlockProps) {
 
       unlock(wallet, seedPhrase)
       await setLockState(false)
+      // A correct password clears the persisted brute-force state, so a
+      // lockout never survives a successful unlock.
+      await clearUnlockLockout()
       setAttempts(0)
+      setLockedUntil(0)
 
       // Persist the decrypted session in memory-only storage so reopening the
       // popup doesn't force a re-unlock (the idle auto-lock timer still applies).
@@ -101,18 +145,20 @@ export function Unlock({ onUnlock }: UnlockProps) {
       onUnlock()
     } catch {
       const newAttempts = attempts + 1
-      setAttempts(newAttempts)
 
       if (newAttempts >= MAX_ATTEMPTS) {
-        setLockedUntil(Date.now() + LOCKOUT_SECONDS * 1000)
+        // Persist the lockout: the counter lives in chrome.storage.local now,
+        // so closing and reopening the popup can no longer reset it, and no
+        // popup-lifetime setTimeout is needed to clear it — the deadline is
+        // checked against Date.now() on every render and every mount.
+        const deadline = Date.now() + LOCKOUT_SECONDS * 1000
+        await setUnlockLockout({ attempts: 0, lockedUntil: deadline })
+        setLockedUntil(deadline)
         setError(`Too many attempts. Try again in ${LOCKOUT_SECONDS}s`)
         setAttempts(0)
-
-        setTimeout(() => {
-          setLockedUntil(0)
-          setError("")
-        }, LOCKOUT_SECONDS * 1000)
       } else {
+        await setUnlockLockout({ attempts: newAttempts, lockedUntil: 0 })
+        setAttempts(newAttempts)
         setError(`Invalid password (${MAX_ATTEMPTS - newAttempts} attempts remaining)`)
       }
 

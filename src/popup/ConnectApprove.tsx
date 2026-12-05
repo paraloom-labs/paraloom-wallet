@@ -70,9 +70,16 @@ export function ConnectApprove({ id, origin, onResolved }: ConnectApproveProps) 
       <h2 className="connect-title">Connect wallet</h2>
       <div className="connect-origin">{host}</div>
       <p className="connect-desc">
-        This site wants to connect to your Paraloom wallet and will be able to
-        see your shielded address. Only connect to sites you trust.
+        This site wants to connect to your Paraloom wallet. If you connect, it
+        will be able to read the following without asking again:
       </p>
+      <ul className="connect-permissions">
+        <li>Your shielded address</li>
+        <li>Your shielded SOL balance</li>
+        <li>Your shielded token balances, per mint</li>
+        <li>Your public Solana address</li>
+      </ul>
+      <p className="connect-desc">Only connect to sites you trust.</p>
       <div className="connect-actions">
         <button
           className="button button-secondary"

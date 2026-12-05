@@ -2212,6 +2212,15 @@ textarea.input {
   line-height: 1.5;
   color: var(--text-secondary);
 }
+.connect-permissions {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  text-align: left;
+  align-self: stretch;
+}
 .connect-actions {
   display: grid;
   grid-template-columns: 1fr 1fr;

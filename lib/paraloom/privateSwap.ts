@@ -33,6 +33,12 @@ import { saveSwapOutput } from "./swapOutputs"
 import { depositV3, spendV3 } from "./transactFlow"
 
 import { WSOL_MINT, isNativeSolOutput } from "./swapReconcileClassify"
+import {
+  SWAP_FEE_ALLOWANCE_LAMPORTS,
+  assertSwapOutputLanded,
+  minOutputAmount,
+  validateSwapTransaction
+} from "./swapTxValidation"
 export { WSOL_MINT, isNativeSolOutput }
 
 /** Lamports left at the fresh address to cover the swap's own costs: the output
@@ -145,11 +151,14 @@ async function fetchWithTimeout(
 
 // Ask the routing service for an UNSIGNED swap tx, with a bounded timeout and a
 // few retries. The service holds no key; it only builds the tx for `freshPubkey`.
+// `slippageBps` is forwarded so the dapp-approved slippage protection actually
+// reaches the router instead of being silently dropped (#1784).
 async function routeSwap(
   freshPubkey: string,
   outputMint: string,
   amount: bigint,
-  inputMint = "SOL"
+  inputMint = "SOL",
+  slippageBps = 100
 ): Promise<{ out_amount: number; swap_transaction: string }> {
   let lastErr: unknown
   for (let attempt = 1; attempt <= ROUTE_RETRIES; attempt++) {
@@ -163,7 +172,8 @@ async function routeSwap(
             input_mint: inputMint,
             output_mint: outputMint,
             amount: Number(amount),
-            user_public_key: freshPubkey
+            user_public_key: freshPubkey,
+            slippage_bps: slippageBps
           })
         },
         ROUTE_TIMEOUT_MS
@@ -190,25 +200,54 @@ async function routeSwap(
 
 // Route -> sign -> submit -> confirm a swap of `swapLamports` SOL at `fresh`.
 // Shared by the live swap and the resume/recovery path so both harden identically.
+// The router-built transaction is validated BEFORE signing (#1784): a
+// compromised router must never get the fresh key to sign arbitrary bytes, and
+// the landed output must clear the slippage-protected minimum before the swap
+// is reported as done.
 async function executeSwapLeg(
   connection: Connection,
   fresh: Keypair,
   outputMint: string,
-  swapLamports: bigint
+  swapLamports: bigint,
+  opts: { slippageBps?: number } = {}
 ): Promise<{ swapSignature: string; outAmount: number }> {
+  const slippageBps = opts.slippageBps ?? 100
+  // Baseline for the post-swap landed check (SOL output): the fresh balance
+  // before the swap leg runs.
+  const solBaseline = BigInt(await connection.getBalance(fresh.publicKey))
   const { out_amount, swap_transaction } = await routeSwap(
     fresh.publicKey.toBase58(),
     outputMint,
-    swapLamports
+    swapLamports,
+    "SOL",
+    slippageBps
   )
   const tx = VersionedTransaction.deserialize(
     Uint8Array.from(Buffer.from(swap_transaction, "base64"))
   )
+  await validateSwapTransaction(connection, tx, {
+    fresh: fresh.publicKey,
+    inputMint: "SOL",
+    inputLamports: swapLamports,
+    outputMint,
+    expectedOutAmount: out_amount,
+    slippageBps
+  })
   tx.sign([fresh])
   const swapSignature = await connection.sendRawTransaction(tx.serialize(), {
     maxRetries: 5
   })
   await waitForSwapConfirmation(connection, swapSignature)
+  await assertSwapOutputLanded(
+    connection,
+    fresh.publicKey,
+    outputMint,
+    minOutputAmount(out_amount, slippageBps),
+    {
+      balance: solBaseline,
+      allowance: SWAP_FEE_ALLOWANCE_LAMPORTS
+    }
+  )
   return { swapSignature, outAmount: out_amount }
 }
 
@@ -368,13 +407,24 @@ export async function privateSwap(
   const { out_amount, swap_transaction } = await routeSwap(
     fresh.publicKey.toBase58(),
     params.outputMint,
-    swapLamports
+    swapLamports,
+    "SOL",
+    params.slippageBps ?? 100
   )
 
-  // 6. Sign the swap with the fresh key locally and submit it.
+  // 6. Validate the router-built transaction BEFORE signing it (#1784), then
+  //    sign the swap with the fresh key locally and submit it.
   const tx = VersionedTransaction.deserialize(
     Uint8Array.from(Buffer.from(swap_transaction, "base64"))
   )
+  await validateSwapTransaction(connection, tx, {
+    fresh: fresh.publicKey,
+    inputMint: "SOL",
+    inputLamports: swapLamports,
+    outputMint: params.outputMint,
+    expectedOutAmount: out_amount,
+    slippageBps: params.slippageBps ?? 100
+  })
   tx.sign([fresh])
   const swapSignature = await connection.sendRawTransaction(tx.serialize(), {
     maxRetries: 5
@@ -399,6 +449,19 @@ export async function privateSwap(
   // when the swap actually lands. We wait up to ~90s and only fail on a real
   // on-chain error (or if it truly never confirms).
   await waitForSwapConfirmation(connection, swapSignature)
+
+  // The swap confirmed — verify the output ACTUALLY landed at the fresh
+  // address at or above the slippage-protected minimum (#1784) before the
+  // result is reported or re-shielded. A router that quoted one amount and
+  // delivered another (or nothing) must surface here, not as a trusted
+  // `outAmount`. Funds stay at the fresh address on failure.
+  await assertSwapOutputLanded(
+    connection,
+    fresh.publicKey,
+    params.outputMint,
+    minOutputAmount(out_amount, params.slippageBps ?? 100),
+    { balance: funded, allowance: SWAP_FEE_ALLOWANCE_LAMPORTS }
+  )
 
   // 7. Optional round trip: re-shield the swapped token back into the pool. The
   //    token is already safely at the fresh address (persisted above), so this
@@ -576,16 +639,30 @@ export async function privateSwapFromToken(
   }
 
   // 4. Route the ACTUAL landed token amount (net of the withdraw fee) into the
-  //    output for the fresh address, then sign locally and submit.
+  //    output for the fresh address, validate the router-built transaction
+  //    BEFORE signing it (#1784), then sign locally and submit.
+  // Baseline for the post-swap landed check (SOL output): the fresh SOL
+  // balance just before the swap leg runs (gas minus the ATA creation cost).
+  const solBaseline = BigInt(await connection.getBalance(fresh.publicKey))
   const { out_amount, swap_transaction } = await routeSwap(
     fresh.publicKey.toBase58(),
     params.outputMint,
     tokenLanded,
-    params.inputMint
+    params.inputMint,
+    params.slippageBps ?? 100
   )
   const tx = VersionedTransaction.deserialize(
     Uint8Array.from(Buffer.from(swap_transaction, "base64"))
   )
+  await validateSwapTransaction(connection, tx, {
+    fresh: fresh.publicKey,
+    inputMint: params.inputMint,
+    inputLamports: 0n,
+    inputToken: { mint: params.inputMint, amount: tokenLanded },
+    outputMint: params.outputMint,
+    expectedOutAmount: out_amount,
+    slippageBps: params.slippageBps ?? 100
+  })
   tx.sign([fresh])
   const swapSignature = await connection.sendRawTransaction(tx.serialize(), {
     maxRetries: 5
@@ -600,6 +677,17 @@ export async function privateSwapFromToken(
     createdAt: Date.now()
   })
   await waitForSwapConfirmation(connection, swapSignature)
+
+  // Verify the output ACTUALLY landed at or above the slippage-protected
+  // minimum (#1784) before the result is reported or re-shielded. Funds stay
+  // at the fresh address on failure.
+  await assertSwapOutputLanded(
+    connection,
+    fresh.publicKey,
+    params.outputMint,
+    minOutputAmount(out_amount, params.slippageBps ?? 100),
+    { balance: solBaseline, allowance: SWAP_FEE_ALLOWANCE_LAMPORTS }
+  )
 
   // 5. Round trip: sweep the swapped output back into the shielded pool. For a
   //    "SOL" output this is a native deposit_note (depositV3 persists the note

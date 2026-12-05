@@ -55,6 +55,19 @@ export function SwapApprove({ id, origin, params, onResolved }: SwapApproveProps
     host = new URL(origin).host
   } catch {}
 
+  // The background defaults reshield per path (#1784): a token-input swap
+  // re-shields unless the dapp explicitly opts out (`?? true`), while a
+  // SOL-input swap leaves the result at the fresh address unless asked
+  // (`?? false`). The screen must show the EFFECTIVE behavior, not the raw
+  // (possibly omitted) param — showing "not re-shielded" for an omitted
+  // token-input reshield told the user the opposite of what happens.
+  const isTokenInput = !!params.inputMint && params.inputMint !== "SOL"
+  const reshieldEffective = params.reshield ?? isTokenInput
+  // Token-input swaps self-fund gas from the user's shielded SOL:
+  // GAS_LAMPORTS (9,000,000 = 0.009 SOL) in lib/paraloom/privateSwap.ts.
+  // That spend was invisible on this screen — it is a real cost of approving.
+  const slippageBps = params.slippageBps ?? 100
+
   async function decide(approved: boolean) {
     if (status !== "idle") return
     setStatus(approved ? "approved" : "rejected")
@@ -101,12 +114,16 @@ export function SwapApprove({ id, origin, params, onResolved }: SwapApproveProps
           {formatAmount(params.amountLamports, inputInfo(params.inputMint).decimals)}{" "}
           {inputInfo(params.inputMint).symbol}
         </strong>{" "}
-        from your shielded balance, exits to a fresh unlinkable address, and swaps
-        to <strong>{tokenLabel(params.outputMint)}</strong> there.{" "}
-        {params.reshield
+        from your shielded balance
+        {isTokenInput
+          ? ", plus 0.009 SOL of your shielded SOL for the swap's gas,"
+          : ""}{" "}
+        exits to a fresh unlinkable address, and swaps to{" "}
+        <strong>{tokenLabel(params.outputMint)}</strong> there.{" "}
+        {reshieldEffective
           ? "The result is re-shielded back into your Paraloom balance."
           : "The result stays at that address (it is not re-shielded)."}{" "}
-        Only approve swaps you started.
+        Max slippage {slippageBps / 100}%. Only approve swaps you started.
       </p>
       <div className="connect-actions">
         <button className="button button-secondary" onClick={() => decide(false)}>

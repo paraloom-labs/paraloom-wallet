@@ -678,6 +678,17 @@ textarea.input {
   opacity: 0.5;
 }
 
+/* Quiz step: non-quizzed words are masked so they cannot be used to
+   eliminate decoys by sight (paraloom-core #1782). */
+.seed-word-masked {
+  opacity: 0.5;
+}
+
+.seed-word-masked .seed-text {
+  color: var(--text-tertiary);
+  letter-spacing: 2px;
+}
+
 .seed-word-blank {
   border-color: rgba(255, 255, 255, 0.1);
   border-style: dashed;

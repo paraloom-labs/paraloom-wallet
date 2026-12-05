@@ -5,6 +5,7 @@ import {
   generateSeedPhrase,
   validateSeedPhrase
 } from "~lib/crypto/keyManagement"
+import { buildOptions, pickDecoys } from "~lib/quiz/seedQuiz"
 import { saveEncryptedWallet, setLockState } from "~lib/storage/secure"
 import { useWalletStore } from "~lib/store/walletStore"
 import type { Account } from "~lib/store/walletStore"
@@ -24,16 +25,6 @@ function pickRandom(count: number, max: number): number[] {
   return indices.slice(0, count).sort((a, b) => a - b)
 }
 
-// Pick N decoy words that are NOT in the correct answers
-function pickDecoys(correctWord: string, allWords: string[], count: number): string[] {
-  const others = allWords.filter(w => w !== correctWord)
-  for (let i = others.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [others[i], others[j]] = [others[j], others[i]]
-  }
-  return others.slice(0, count)
-}
-
 export function Onboarding({ onComplete }: OnboardingProps) {
   const [step, setStep] = useState<"welcome" | "create" | "import">("welcome")
   const [createStep, setCreateStep] = useState<1 | 2 | 3>(1)
@@ -46,6 +37,9 @@ export function Onboarding({ onComplete }: OnboardingProps) {
   const [verifyAnswers, setVerifyAnswers] = useState<Record<number, string>>({})
   const [verifyError, setVerifyError] = useState("")
   const [activeQuestionIdx, setActiveQuestionIdx] = useState(0)
+  // Bumped on every wrong answer so the options are re-picked and reshuffled
+  // for the next round — a wrong guess must teach the guesser nothing.
+  const [verifyRound, setVerifyRound] = useState(0)
   const { unlock, addAccount, setSeedPhrase: setSeedPhraseStore } = useWalletStore()
 
   const words = seedPhrase ? seedPhrase.split(" ") : []
@@ -56,23 +50,19 @@ export function Onboarding({ onComplete }: OnboardingProps) {
     return pickRandom(3, 12)
   }, [seedPhrase])
 
-  // Generate shuffled options for each hidden word
+  // Generate shuffled options for each hidden word. Decoys are drawn from
+  // the full BIP39 wordlist (never from the seed itself), and the options
+  // are re-picked + reshuffled on every wrong answer (verifyRound).
   const verifyOptions = useMemo(() => {
     if (words.length !== 12 || hiddenIndices.length === 0) return {}
     const opts: Record<number, string[]> = {}
     for (const idx of hiddenIndices) {
       const correct = words[idx]
       const decoys = pickDecoys(correct, words, 3)
-      const choices = [correct, ...decoys]
-      // Shuffle
-      for (let i = choices.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [choices[i], choices[j]] = [choices[j], choices[i]]
-      }
-      opts[idx] = choices
+      opts[idx] = buildOptions(correct, decoys)
     }
     return opts
-  }, [seedPhrase, hiddenIndices])
+  }, [seedPhrase, hiddenIndices, verifyRound])
 
   function handleCreateWallet() {
     try {
@@ -107,10 +97,12 @@ export function Onboarding({ onComplete }: OnboardingProps) {
         }
       }
     } else {
-      // Wrong — shake + reset all
+      // Wrong — shake + reset all, and reshuffle the options so the next
+      // round cannot be passed by eliminating the options tried before.
       setVerifyError("Wrong word! Try again from the beginning.")
       setVerifyAnswers({})
       setActiveQuestionIdx(0)
+      setVerifyRound((r) => r + 1)
     }
   }
 
@@ -339,10 +331,13 @@ export function Onboarding({ onComplete }: OnboardingProps) {
                         )
                       }
 
+                      // Non-quizzed words stay hidden during the quiz: showing
+                      // them would let a decoy drawn from the seed be
+                      // eliminated on sight (paraloom-core #1782).
                       return (
-                        <div key={i} className="seed-word seed-word-visible">
+                        <div key={i} className="seed-word seed-word-masked">
                           <span className="seed-index">{i + 1}</span>
-                          <span className="seed-text">{word}</span>
+                          <span className="seed-text">•••</span>
                         </div>
                       )
                     })}
@@ -388,6 +383,7 @@ export function Onboarding({ onComplete }: OnboardingProps) {
                     setVerifyAnswers({})
                     setVerifyError("")
                     setActiveQuestionIdx(0)
+                    setVerifyRound(0)
                   }}>
                   Back to Seed Phrase
                 </button>

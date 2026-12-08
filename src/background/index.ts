@@ -2,6 +2,12 @@ import { Connection, PublicKey } from "@solana/web3.js"
 
 import { getAutoLockMinutes, getStoredWallet, isWalletLocked, setLockState } from "~lib/storage/secure"
 import { addApprovedOrigin, isOriginApproved, removeApprovedOrigin } from "~lib/storage/connections"
+import {
+  clearPendingConnection,
+  consumePendingConnection,
+  getValidPendingConnection,
+  savePendingConnection
+} from "~lib/storage/pendingConnection"
 import { clearSession, getLastActivity, loadSession, recordActivity } from "~lib/storage/session"
 import { addNote, getNotes, markNoteSpentByCommitment, shieldedBalance, shieldedTokenBalances, type ShieldedNote } from "~lib/paraloom/notes"
 import { scanForNotes } from "~lib/paraloom/scan"
@@ -216,41 +222,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // ── Connection-approval messages (from the popup) ──
 
   if (message.type === "GET_PENDING_CONNECTION") {
-    // Read from persisted storage so the approval screen still appears even if
-    // the worker was recycled after the request was registered.
-    chrome.storage.session
-      .get("pendingConn")
-      .then((r) => sendResponse((r.pendingConn as { id: number; origin: string } | undefined) ?? null))
+    // Read from persisted storage and enforce `expiresAt` so a stale request
+    // cannot survive MV3 service-worker eviction (#305).
+    getValidPendingConnection()
+      .then((pc) => sendResponse(pc ? { id: pc.id, origin: pc.origin } : null))
       .catch(() => sendResponse(null))
     return true
   }
 
   if (message.type === "APPROVE_CONNECTION") {
-    // Record the approval from PERSISTED pending state, so it works even in a
-    // worker that respawned after the original CONNECT_WALLET handler (and its
-    // in-memory pendingConnection + held response) were evicted mid-wait. The
-    // page confirms the connection by polling isConnected(), which reads this
-    // durable approval — no reliance on a held response surviving the wait.
-    chrome.storage.session
-      .get("pendingConn")
-      .then(async (r) => {
-        const pc = r.pendingConn as { id: number; origin: string } | undefined
-        if (pc && pc.id === message.id) {
-          connectedOrigin = pc.origin
-          await addApprovedOrigin(pc.origin)
-          await chrome.storage.session.remove("pendingConn").catch(() => {})
-          if (pendingConnection && pendingConnection.id === message.id) {
-            pendingConnection.resolve(true)
+    // Record the approval from PERSISTED pending state, enforcing both ID match
+    // and `expiresAt` so stale/missing/mismatched approvals fail closed instead
+    // of unconditionally returning `{ success: true }` (#305).
+    consumePendingConnection(message.id)
+      .then(async (res) => {
+        if (!res.ok) {
+          if (res.reason === "expired" && pendingConnection && pendingConnection.id === message.id) {
+            pendingConnection.resolve(false)
           }
+          sendResponse({
+            success: false,
+            error:
+              res.reason === "expired"
+                ? "Connection request expired"
+                : "No matching pending connection request"
+          })
+          return
+        }
+        connectedOrigin = res.record.origin
+        await addApprovedOrigin(res.record.origin)
+        if (pendingConnection && pendingConnection.id === message.id) {
+          pendingConnection.resolve(true)
         }
         sendResponse({ success: true })
       })
-      .catch(() => sendResponse({ success: true }))
+      .catch(() => sendResponse({ success: false, error: "Failed to approve connection" }))
     return true
   }
 
   if (message.type === "REJECT_CONNECTION") {
-    void chrome.storage.session.remove("pendingConn").catch(() => {})
+    void clearPendingConnection().catch(() => {})
     if (pendingConnection && pendingConnection.id === message.id) {
       pendingConnection.resolve(false)
     }
@@ -497,7 +508,7 @@ function requestApproval(origin: string, timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {
     const id = ++connectionIdCounter
     const clearPersisted = () =>
-      void chrome.storage.session.remove("pendingConn").catch(() => {})
+      void clearPendingConnection().catch(() => {})
     const timer = setTimeout(() => {
       if (pendingConnection?.id === id) {
         pendingConnection = null
@@ -515,10 +526,10 @@ function requestApproval(origin: string, timeoutMs: number): Promise<boolean> {
         resolve(approved)
       }
     }
-    // Persist so the pending approval survives an MV3 worker eviction during the
-    // wait: the popup reads it via GET_PENDING_CONNECTION and APPROVE_CONNECTION
-    // records the approval from it, even in a freshly respawned worker.
-    void chrome.storage.session.set({ pendingConn: { id, origin } }).catch(() => {})
+    // Persist with an explicit `expiresAt` timestamp so the pending approval
+    // survives an MV3 worker eviction during the wait but expires cleanly if
+    // the worker was evicted past the timeout (#305).
+    void savePendingConnection(id, origin, timeoutMs).catch(() => {})
   })
 }
 

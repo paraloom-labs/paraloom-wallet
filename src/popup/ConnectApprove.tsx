@@ -7,7 +7,7 @@ interface ConnectApproveProps {
   onResolved: () => void
 }
 
-type Status = "idle" | "connected" | "rejected"
+type Status = "idle" | "submitting" | "connected" | "rejected" | "expired"
 
 function sendMessage(message: Record<string, unknown>): Promise<unknown> {
   return new Promise((resolve) => chrome.runtime.sendMessage(message, resolve))
@@ -23,12 +23,18 @@ export function ConnectApprove({ id, origin, onResolved }: ConnectApproveProps) 
 
   async function decide(approved: boolean) {
     if (status !== "idle") return
-    setStatus(approved ? "connected" : "rejected")
+    setStatus("submitting")
 
-    await sendMessage({
+    const response = (await sendMessage({
       type: approved ? "APPROVE_CONNECTION" : "REJECT_CONNECTION",
       id
-    })
+    })) as { success?: boolean; error?: string } | undefined
+
+    if (approved) {
+      setStatus(response?.success === true ? "connected" : "expired")
+    } else {
+      setStatus("rejected")
+    }
 
     // Hold the confirmation screen briefly so the transition reads as
     // intentional, then close the request window. We deliberately do NOT flip
@@ -37,11 +43,17 @@ export function ConnectApprove({ id, origin, onResolved }: ConnectApproveProps) 
     setTimeout(() => {
       window.close()
       setTimeout(onResolved, 400)
-    }, approved ? 900 : 350)
+    }, approved && response?.success === true ? 900 : 350)
   }
 
-  if (status !== "idle") {
+  if (status !== "idle" && status !== "submitting") {
     const approved = status === "connected"
+    const title =
+      status === "connected"
+        ? "Connected"
+        : status === "expired"
+          ? "Request expired"
+          : "Rejected"
     return (
       <div className="connect-approve">
         <div className="connect-result">
@@ -57,7 +69,7 @@ export function ConnectApprove({ id, origin, onResolved }: ConnectApproveProps) 
               </svg>
             )}
           </div>
-          <h2 className="connect-title">{approved ? "Connected" : "Rejected"}</h2>
+          <h2 className="connect-title">{title}</h2>
           <div className="connect-origin">{host}</div>
         </div>
       </div>

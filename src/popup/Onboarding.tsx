@@ -5,6 +5,7 @@ import {
   generateSeedPhrase,
   validateSeedPhrase
 } from "~lib/crypto/keyManagement"
+import { pickSeedQuizDecoys } from "~lib/crypto/seedQuiz"
 import { saveEncryptedWallet, setLockState } from "~lib/storage/secure"
 import { useWalletStore } from "~lib/store/walletStore"
 import type { Account } from "~lib/store/walletStore"
@@ -24,16 +25,6 @@ function pickRandom(count: number, max: number): number[] {
   return indices.slice(0, count).sort((a, b) => a - b)
 }
 
-// Pick N decoy words that are NOT in the correct answers
-function pickDecoys(correctWord: string, allWords: string[], count: number): string[] {
-  const others = allWords.filter(w => w !== correctWord)
-  for (let i = others.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [others[i], others[j]] = [others[j], others[i]]
-  }
-  return others.slice(0, count)
-}
-
 export function Onboarding({ onComplete }: OnboardingProps) {
   const [step, setStep] = useState<"welcome" | "create" | "import">("welcome")
   const [createStep, setCreateStep] = useState<1 | 2 | 3>(1)
@@ -50,19 +41,27 @@ export function Onboarding({ onComplete }: OnboardingProps) {
 
   const words = seedPhrase ? seedPhrase.split(" ") : []
 
-  // Pick 3 random word indices to quiz on (memoized per seed phrase)
+  // Pick 3 random word indices to quiz on (memoized per seed phrase AND
+  // per quiz attempt: a wrong answer bumps quizAttempt, which re-draws the
+  // positions, the correct words, and the decoys, so a retry is a genuinely
+  // different question rather than the same one with the same options).
+  const [quizAttempt, setQuizAttempt] = useState(0)
   const hiddenIndices = useMemo(() => {
     if (words.length !== 12) return []
     return pickRandom(3, 12)
-  }, [seedPhrase])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seedPhrase, quizAttempt])
 
-  // Generate shuffled options for each hidden word
+  // Generate shuffled options for each hidden word. Decoys come from the
+  // full BIP-39 wordlist (pickSeedQuizDecoys), not from the seed's own words:
+  // seed-word decoys were all visible in the 9-plaintext grid, so the quiz
+  // was solvable by elimination alone (#306).
   const verifyOptions = useMemo(() => {
     if (words.length !== 12 || hiddenIndices.length === 0) return {}
     const opts: Record<number, string[]> = {}
     for (const idx of hiddenIndices) {
       const correct = words[idx]
-      const decoys = pickDecoys(correct, words, 3)
+      const decoys = pickSeedQuizDecoys([correct], 3)
       const choices = [correct, ...decoys]
       // Shuffle
       for (let i = choices.length - 1; i > 0; i--) {
@@ -111,6 +110,10 @@ export function Onboarding({ onComplete }: OnboardingProps) {
       setVerifyError("Wrong word! Try again from the beginning.")
       setVerifyAnswers({})
       setActiveQuestionIdx(0)
+      // Re-draw positions and options so the retry is a different question
+      // (#306): with the old in-seed decoys the reshuffled options could
+      // still be eliminated against the visible grid.
+      setQuizAttempt(a => a + 1)
     }
   }
 

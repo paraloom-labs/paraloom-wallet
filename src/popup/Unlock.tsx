@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
   decryptWallet,
   decryptSeedPhrase,
@@ -11,6 +11,10 @@ import {
   migrateWalletToScrypt,
   setLockState
 } from "~lib/storage/secure"
+import {
+  loadUnlockLockout,
+  saveUnlockLockout
+} from "~lib/storage/unlockLockout"
 import { saveSession } from "~lib/storage/session"
 import { useWalletStore } from "~lib/store/walletStore"
 import type { Account } from "~lib/store/walletStore"
@@ -29,6 +33,7 @@ export function Unlock({ onUnlock }: UnlockProps) {
   const [loading, setLoading] = useState(false)
   const [attempts, setAttempts] = useState(0)
   const [lockedUntil, setLockedUntil] = useState(0)
+  const [hydrated, setHydrated] = useState(false)
   const { unlock, setSeedPhrase, addAccount } = useWalletStore()
 
   const isLockedOut = Date.now() < lockedUntil
@@ -36,8 +41,40 @@ export function Unlock({ onUnlock }: UnlockProps) {
     ? Math.ceil((lockedUntil - Date.now()) / 1000)
     : 0
 
+  // #1783: restore the persisted failed-attempt state on mount so the
+  // lockout survives popup reopen. The deadline is absolute, so a
+  // lockout started before the last close is still in effect here.
+  useEffect(() => {
+    let cancelled = false
+    void loadUnlockLockout().then((state) => {
+      if (cancelled) return
+      setAttempts(state.attempts)
+      setLockedUntil(state.lockedUntil)
+      if (state.lockedUntil > Date.now()) {
+        setError(`Too many attempts. Try again in ${Math.ceil((state.lockedUntil - Date.now()) / 1000)}s`)
+      }
+      setHydrated(true)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // Clear the lockout error message once the persisted deadline passes,
+  // without the counter reset that used to live in a popup-bound
+  // setTimeout.
+  useEffect(() => {
+    if (!hydrated || lockedUntil === 0 || Date.now() >= lockedUntil) return
+    const timer = setTimeout(() => {
+      setLockedUntil(0)
+      setError("")
+      void saveUnlockLockout({ attempts: 0, lockedUntil: 0 })
+    }, lockedUntil - Date.now())
+    return () => clearTimeout(timer)
+  }, [hydrated, lockedUntil])
+
   async function handleUnlock() {
-    if (isLockedOut) return
+    if (isLockedOut || !hydrated) return
     setError("")
     setLoading(true)
 
@@ -86,6 +123,8 @@ export function Unlock({ onUnlock }: UnlockProps) {
       unlock(wallet, seedPhrase)
       await setLockState(false)
       setAttempts(0)
+      // A successful unlock resets the persisted counter (#1783).
+      void saveUnlockLockout({ attempts: 0, lockedUntil: 0 })
 
       // Persist the decrypted session in memory-only storage so reopening the
       // popup doesn't force a re-unlock (the idle auto-lock timer still applies).
@@ -100,20 +139,22 @@ export function Unlock({ onUnlock }: UnlockProps) {
       chrome.runtime.sendMessage({ type: "ACTIVITY" })
       onUnlock()
     } catch {
-      const newAttempts = attempts + 1
-      setAttempts(newAttempts)
+      // #1783: count against the persisted state, not the in-memory
+      // counter, so reopening the popup cannot reset the lockout.
+      const persisted = await loadUnlockLockout()
+      const base = Date.now() < persisted.lockedUntil ? 0 : persisted.attempts
+      const newAttempts = base + 1
 
       if (newAttempts >= MAX_ATTEMPTS) {
-        setLockedUntil(Date.now() + LOCKOUT_SECONDS * 1000)
+        const until = Date.now() + LOCKOUT_SECONDS * 1000
+        setLockedUntil(until)
         setError(`Too many attempts. Try again in ${LOCKOUT_SECONDS}s`)
         setAttempts(0)
-
-        setTimeout(() => {
-          setLockedUntil(0)
-          setError("")
-        }, LOCKOUT_SECONDS * 1000)
+        await saveUnlockLockout({ attempts: 0, lockedUntil: until })
       } else {
+        setAttempts(newAttempts)
         setError(`Invalid password (${MAX_ATTEMPTS - newAttempts} attempts remaining)`)
+        await saveUnlockLockout({ attempts: newAttempts, lockedUntil: 0 })
       }
 
       setPassword("")

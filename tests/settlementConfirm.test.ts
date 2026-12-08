@@ -90,3 +90,132 @@ describe("confirmCommitmentInTree", () => {
     expect(calls).toBe(2)
   })
 })
+
+// ---------------------------------------------------------------------------
+// #238 — four defects in the same loop
+//
+// 1. hex comparison was case-sensitive, so a caller's uppercase commitment never
+//    matched the lowercase leaves from `Buffer.toString("hex")`
+// 2. an empty commitment matched any empty leaf stub
+// 3. `pollMs <= 0` busy-spun on a full history scan
+// 4. the final sleep ran past the deadline and then issued one extra fetch
+// ---------------------------------------------------------------------------
+
+describe("#238 commitment matching and polling", () => {
+  it("matches an uppercase target against lowercase leaves", async () => {
+    const clock = fakeClock(1000)
+    const settled = await confirmCommitmentInTree(
+      async () => [{ commitmentHex: TARGET }],
+      TARGET.toUpperCase(),
+      10_000,
+      1000,
+      clock
+    )
+    expect(settled).toBe(true)
+  })
+
+  it("matches a 0x-prefixed target", async () => {
+    const clock = fakeClock(1000)
+    const settled = await confirmCommitmentInTree(
+      async () => [{ commitmentHex: TARGET }],
+      "0x" + TARGET,
+      10_000,
+      1000,
+      clock
+    )
+    expect(settled).toBe(true)
+  })
+
+  it("still matches case-insensitively in the leaves themselves", async () => {
+    const clock = fakeClock(1000)
+    const settled = await confirmCommitmentInTree(
+      async () => [{ commitmentHex: TARGET.toUpperCase() }],
+      TARGET,
+      10_000,
+      1000,
+      clock
+    )
+    expect(settled).toBe(true)
+  })
+
+  it("never reports settlement for an empty commitment", async () => {
+    // Used to match any leaf whose commitmentHex was also "", which reads as a
+    // settled transact that never happened — the wallet would then mark inputs
+    // spent and drop the change note.
+    const clock = fakeClock(1000)
+    const settled = await confirmCommitmentInTree(
+      async () => [{ commitmentHex: "" }, { commitmentHex: "" }],
+      "",
+      10_000,
+      1000,
+      clock
+    )
+    expect(settled).toBe(false)
+  })
+
+  it("rejects malformed commitments without polling at all", async () => {
+    for (const bad of ["", "zz", TARGET.slice(0, 62), TARGET + "aa"]) {
+      let fetches = 0
+      const clock = fakeClock(1000)
+      const settled = await confirmCommitmentInTree(
+        async () => {
+          fetches++
+          return [{ commitmentHex: TARGET }]
+        },
+        bad,
+        10_000,
+        1000,
+        clock
+      )
+      expect(settled).toBe(false)
+      expect(fetches).toBe(0)
+    }
+  })
+
+  it("does not busy-spin when pollMs is non-positive", async () => {
+    // `sleep(0)` yielded immediately, so this loop ran the fetch thousands of
+    // times on the real clock. Count the iterations instead of the wall time.
+    let fetches = 0
+    const settled = await confirmCommitmentInTree(
+      async () => {
+        fetches++
+        return [{ commitmentHex: OTHER }]
+      },
+      TARGET,
+      5000,
+      0,
+      {
+        now: (() => {
+          let t = 0
+          return () => (t += 1000)
+        })(),
+        sleep: async () => {}
+      }
+    )
+    expect(settled).toBe(false)
+    // One fetch per poll, at the default interval rather than a tight loop.
+    expect(fetches).toBeLessThanOrEqual(3)
+  })
+
+  it("does not fetch after the deadline has elapsed", async () => {
+    // The old loop slept the full interval even when it overshot the deadline,
+    // then ran one more full history scan that could only return false.
+    const clock = fakeClock(1000)
+    let fetches = 0
+    const settled = await confirmCommitmentInTree(
+      async () => {
+        fetches++
+        return [{ commitmentHex: OTHER }]
+      },
+      TARGET,
+      2500, // 2.5 polls: an interval of 1000 overshoots on the third
+      1000,
+      clock
+    )
+    expect(settled).toBe(false)
+    // Correct: fetches at t=0, 1000, 2000, then the final one lands exactly on
+    // the deadline at 2500 and returns without sleeping again. The old loop
+    // slept the full 1000 past the deadline and then fetched a fifth time.
+    expect(fetches).toBe(4)
+  })
+})

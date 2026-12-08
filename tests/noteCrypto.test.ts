@@ -21,7 +21,7 @@
 
 import { encryptNote, tryDecryptNote, type NotePlaintext } from "~lib/paraloom/noteCrypto"
 import * as nacl from "tweetnacl"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import vectors from "./vectors/note_envelope_v1.json"
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex")
@@ -247,5 +247,84 @@ describe("trial decryption", () => {
     bundle.set(nonce, 33)
     bundle.set(ct, 57)
     expect(tryDecryptNote(RECIPIENT_SECRET, hex(bundle))).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Envelope length is exact, not a lower bound (#232)
+//
+// A 72-byte plaintext plus the 16-byte Poly1305 tag makes `ct` 88 bytes, so a
+// bundle is 145 bytes tagged or 144 legacy and nothing in between. The old
+// guard was `bundle.length < off + 56 + 16`, which let a 145-byte v1 bundle
+// fall through to `off = 0` after the tagged parse failed — one wasted X25519
+// scalar multiplication per foreign note in `/transact/scan`.
+// ---------------------------------------------------------------------------
+
+describe("envelope length is exact (#232)", () => {
+  it("accepts the 145-byte v1 vector", () => {
+    expect(bytes(V1_BUNDLE_HEX)).toHaveLength(145)
+    expect(tryDecryptNote(RECIPIENT_SECRET, V1_BUNDLE_HEX)).toEqual(NOTE)
+  })
+
+  it("still opens the 144-byte legacy envelope", () => {
+    expect(bytes(LEGACY_BUNDLE_HEX)).toHaveLength(144)
+    expect(tryDecryptNote(RECIPIENT_SECRET, LEGACY_BUNDLE_HEX)).toEqual(NOTE)
+  })
+
+  it("opens a legacy bundle whose epk starts with 0x01", () => {
+    expect(bytes(LEGACY_AMBIGUOUS_HEX)).toHaveLength(144)
+    expect(tryDecryptNote(RECIPIENT_SECRET, LEGACY_AMBIGUOUS_HEX)).not.toBeNull()
+  })
+
+  it("runs exactly one box.open per v1 bundle, not two", () => {
+    // This is the only assertion that actually detects #232. The old guard let a
+    // 145-byte v1 bundle fall through to `off = 0` after the tagged parse
+    // failed, doubling the X25519 cost per foreign note. The return value is
+    // `null` either way, so a black-box assertion cannot see it — count the
+    // primitive instead.
+    const spy = vi.spyOn(nacl.box, "open")
+    try {
+      spy.mockClear()
+      expect(tryDecryptNote(RECIPIENT_SECRET, V1_BUNDLE_HEX)).toEqual(NOTE)
+      expect(spy).toHaveBeenCalledTimes(1)
+
+      // A bundle sealed to someone else: still exactly one attempt.
+      spy.mockClear()
+      const foreign = encryptNote("ff".repeat(32), NOTE)
+      expect(tryDecryptNote(RECIPIENT_SECRET, foreign)).toBeNull()
+      expect(spy).toHaveBeenCalledTimes(1)
+
+      // Legacy layout: one attempt.
+      spy.mockClear()
+      expect(tryDecryptNote(RECIPIENT_SECRET, LEGACY_BUNDLE_HEX)).toEqual(NOTE)
+      expect(spy).toHaveBeenCalledTimes(1)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it("makes no decrypt attempt at all for a wrong-length bundle", () => {
+    // Rejecting on length alone is the cheapest possible path.
+    const spy = vi.spyOn(nacl.box, "open")
+    try {
+      spy.mockClear()
+      for (const extra of [1, 2, 16, 88]) {
+        expect(tryDecryptNote(RECIPIENT_SECRET, V1_BUNDLE_HEX + "00".repeat(extra))).toBeNull()
+      }
+      expect(spy).toHaveBeenCalledTimes(0)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it("rejects a 145-byte bundle whose first byte is not the v1 tag", () => {
+    const bogus = "00" + V1_BUNDLE_HEX.slice(2)
+    expect(tryDecryptNote(RECIPIENT_SECRET, bogus)).toBeNull()
+  })
+
+  it("rejects empty and truncated bundles without throwing", () => {
+    expect(tryDecryptNote(RECIPIENT_SECRET, "")).toBeNull()
+    expect(tryDecryptNote(RECIPIENT_SECRET, "01")).toBeNull()
+    expect(tryDecryptNote(RECIPIENT_SECRET, V1_BUNDLE_HEX.slice(0, 8))).toBeNull()
   })
 })

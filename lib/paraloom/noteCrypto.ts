@@ -20,6 +20,13 @@
 // byte-identical to the pre-tag encoding.
 const ENVELOPE_TAG_V1 = 0x01
 
+// Fixed envelope sizes. `nacl.box` adds a 16-byte Poly1305 tag to the 72-byte
+// `NotePlaintext`, so `ct` is always 88 bytes and the totals are exact.
+const NOTE_PLAINTEXT_LENGTH = 72
+const BOX_OVERHEAD_LENGTH = 16
+const LEGACY_ENVELOPE_LENGTH = 32 + 24 + NOTE_PLAINTEXT_LENGTH + BOX_OVERHEAD_LENGTH
+const V1_ENVELOPE_LENGTH = 1 + LEGACY_ENVELOPE_LENGTH
+
 import { randomBytes } from "@noble/hashes/utils"
 import * as nacl from "tweetnacl"
 
@@ -80,14 +87,34 @@ export function encryptNote(recipientBoxPubHex: string, note: NotePlaintext): st
 export function tryDecryptNote(boxSecretKey: Uint8Array, bundleHex: string): NotePlaintext | null {
   const bundle = hexToBytes(bundleHex)
 
-  // Parse the v1-tagged envelope (epk at offset 1) and, for notes delivered
-  // before the tag was added, the legacy untagged one (epk at offset 0). When
-  // the first byte is 0x01 both are possible (a legacy epk can start with 0x01),
-  // so try tagged first then legacy; `box.open` authenticates, so only the
-  // correct parse decrypts. Otherwise it can only be legacy.
-  const offsets = bundle[0] === ENVELOPE_TAG_V1 ? [1, 0] : [0]
-  for (const off of offsets) {
-    if (bundle.length < off + 56 + 16) continue
+  // Both envelopes carry a 72-byte plaintext, and `nacl.box` always adds a
+  // 16-byte Poly1305 tag, so `ct` is 88 bytes and the total length is fixed:
+  //
+  //   tagged:  1 (tag) + 32 (epk) + 24 (nonce) + 88 (ct) = 145
+  //   legacy:                32 (epk) + 24 (nonce) + 88 (ct) = 144
+  //
+  // Anything else cannot decrypt to a note. Checking the length exactly rather
+  // than as a lower bound is what keeps the ambiguous case cheap: a v1 bundle
+  // whose epk starts with 0x01 is only tried at offset 1, so we no longer run a
+  // full X25519 scalar multiplication on shifted bytes that can never open
+  // (the shifted `ct` would be 89 bytes and could only yield a 73-byte
+  // plaintext, which fails the `pt.length === 72` check anyway).
+  const candidates: number[] = []
+  if (bundle.length === V1_ENVELOPE_LENGTH && bundle[0] === ENVELOPE_TAG_V1) {
+    candidates.push(1)
+  }
+  if (bundle.length === LEGACY_ENVELOPE_LENGTH) {
+    // A 145-byte bundle whose tag byte is not 0x01 is malformed: the lengths
+    // cannot match the untagged layout, so do not fall through to it.
+    candidates.push(0)
+  } else if (bundle.length === V1_ENVELOPE_LENGTH && bundle[0] !== ENVELOPE_TAG_V1) {
+    // Length says v1 but the tag does not. Core's `check_relayable` reserves
+    // tag 0x00 and hands 0x01 to the v1 parser, so this is not a bundle this
+    // wallet produced; refuse rather than guess at a shifted parse.
+    return null
+  }
+
+  for (const off of candidates) {
     const epk = bundle.slice(off, off + 32)
     const nonce = bundle.slice(off + 32, off + 56)
     const ct = bundle.slice(off + 56)

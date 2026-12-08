@@ -9,7 +9,6 @@ import * as nacl from "tweetnacl"
 // Circuit v3 (#350): the address carries the circom-Poseidon spend pubkey the
 // v3 note commitments bind to. Addresses derived before the v3 cutover used
 // the old sponge Poseidon and died with the pool reset.
-import { v3NotePubkey as deriveSpendPub } from "~lib/prover"
 
 // scrypt parameters for password-based key derivation.
 // N=2^15 / r=8 / p=1 → ~100ms in-popup, 32 MiB memory-hard work factor.
@@ -70,6 +69,10 @@ export async function deriveShieldedAddress(
   spendPrivkey: Uint8Array
 ): Promise<string> {
   const boxHex = Buffer.from(boxPublicKey).toString("hex")
+  // Imported lazily: `~lib/prover` pulls in the wasm prover at module load, and
+  // this is its only consumer. A top-level import made every function in this
+  // file untestable in a plain Node environment (#237).
+  const { v3NotePubkey: deriveSpendPub } = await import("~lib/prover")
   const spendHex = await deriveSpendPub(Buffer.from(spendPrivkey).toString("hex"))
   const body = `${boxHex}${spendHex}`
   return `paraloom1${withChecksum(body)}`
@@ -124,6 +127,34 @@ export function validateSeedPhrase(seedPhrase: string): boolean {
  * leave the two on different algorithms. Any such change must ship a
  * derivation-version marker (#3).
  */
+/// Largest account index representable in the 4-byte BE field below.
+const MAX_ACCOUNT_INDEX = 0xffffffff
+
+/// Reject anything `DataView.setUint32` would coerce silently.
+///
+/// `setUint32` applies ECMAScript `ToUint32` (`x >>> 0`). Without a guard:
+///   - `NaN` and `0.9` become 0, deriving Account 0 under another name;
+///   - `-1` wraps to 4294967295;
+///   - `2 ** 32` wraps modulo 2^32 back to 0, colliding with Account 0.
+/// A wallet that derives a valid but *wrong* keypair looks like an empty
+/// account rather than an error, so fail loudly at the call site instead.
+function assertValidAccountIndex(accountIndex: number): void {
+  if (typeof accountIndex !== "number" || !Number.isFinite(accountIndex)) {
+    throw new Error(`Invalid account index: ${String(accountIndex)}`)
+  }
+  if (!Number.isInteger(accountIndex)) {
+    throw new Error(`Invalid account index: ${accountIndex} is not an integer`)
+  }
+  if (accountIndex < 0) {
+    throw new Error(`Invalid account index: ${accountIndex} is negative`)
+  }
+  if (accountIndex > MAX_ACCOUNT_INDEX) {
+    throw new Error(
+      `Invalid account index: ${accountIndex} exceeds ${MAX_ACCOUNT_INDEX}`
+    )
+  }
+}
+
 export async function deriveKeypairFromSeed(
   seedPhrase: string,
   accountIndex: number = 0
@@ -131,6 +162,8 @@ export async function deriveKeypairFromSeed(
   if (!validateSeedPhrase(seedPhrase)) {
     throw new Error("Invalid seed phrase")
   }
+  // Before the KDF: an invalid index must not cost a full seed derivation.
+  assertValidAccountIndex(accountIndex)
 
   // Convert seed to bytes
   const seed = bip39.mnemonicToSeedSync(seedPhrase)

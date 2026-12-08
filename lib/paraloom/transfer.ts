@@ -5,10 +5,15 @@
 // The spend secrets never leave the wallet.
 
 import { addressBoxPubHex, addressSpendPubHex } from "~lib/crypto/keyManagement"
-import { NATIVE_ASSET_HEX, noteCommitmentV2, proveTransferV2 } from "~lib/prover"
+// The wasm prover is imported lazily at each call site: a module-scope import
+// pulls the wasm binary in, which makes this file unloadable in a plain Node
+// test runner (same reason as `keyManagement.ts`). `NATIVE_ASSET_HEX` is a
+// constant, so it is inlined rather than imported.
+const NATIVE_ASSET_HEX = "00".repeat(32)
 
 import { PATH_SERVER_URL, TRANSFER_INGRESS_URL } from "./constants"
 import { encryptNote } from "./noteCrypto"
+import { confirmCommitmentInTree, type LeafRef } from "./settlementConfirm"
 import {
   addDiscoveredNote,
   markNoteSpent,
@@ -16,7 +21,7 @@ import {
   type ShieldedNote
 } from "./notes"
 
-interface MerklePathResponse {
+export interface MerklePathResponse {
   root: string
   path: string[]
   indices: boolean[]
@@ -25,7 +30,24 @@ interface MerklePathResponse {
 export interface TransferResult {
   requestId: string
   changeCommitment: string
+  /// True once the change output commitment is visible in the on-chain tree.
+  /// Local bookkeeping is only mutated when this is true; a caller that cannot
+  /// verify gets `false` and an untouched ledger rather than a silent mutation.
+  settled: boolean
 }
+
+export interface TransferOptions {
+  /// Settlement signal. Defaults to polling the Merkle tree for the change
+  /// commitment, mirroring `transactFlow.confirmSettledByTree`.
+  confirmSettled?: () => Promise<boolean>
+  /// Seams for tests: the tree reader and the poll cadence.
+  fetchLeaves?: () => Promise<LeafRef[]>
+  settleTimeoutMs?: number
+  settlePollMs?: number
+}
+
+const SETTLE_TIMEOUT_MS = 150_000
+const SETTLE_POLL_MS = 2_000
 
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")
@@ -56,7 +78,8 @@ export async function transfer(
   recipientShieldedAddress: string,
   amount: bigint,
   inputs: [ShieldedNote, ShieldedNote],
-  spendPrivkeyHex: string
+  spendPrivkeyHex: string,
+  opts: TransferOptions = {}
 ): Promise<TransferResult> {
   const inputTotal = inputs.reduce((sum, n) => sum + BigInt(n.amount), 0n)
   if (inputTotal < amount) {
@@ -71,27 +94,10 @@ export async function transfer(
   const ownSpendPub = addressSpendPubHex(ownShieldedAddress)
   const ownBoxPub = addressBoxPubHex(ownShieldedAddress)
 
-  // Pull each input's Merkle path. Both must prove against the same root; the
-  // tree is stable between these two quick reads on devnet, so use the latest.
-  let root = ""
-  const proofInputs = []
-  for (const note of inputs) {
-    const commitment = await noteCommitmentV2(
-      BigInt(note.amount),
-      spendPrivkeyHex,
-      note.blinding,
-      note.assetId
-    )
-    const pathRes = await fetchPath(commitment)
-    root = pathRes.root
-    proofInputs.push({
-      amount: Number(note.amount),
-      blinding_hex: note.blinding,
-      privkey_hex: spendPrivkeyHex,
-      path_hex: pathRes.path,
-      indices: pathRes.indices
-    })
-  }
+  const { root, proofInputs } = await fetchProofInputsMatchingRoot(
+    inputs,
+    spendPrivkeyHex
+  )
 
   // Output 0 → recipient, output 1 → change back to self. Fresh blinding each.
   const outBlind0 = randomHex32()
@@ -101,6 +107,7 @@ export async function transfer(
     { amount: Number(change), blinding_hex: outBlind1, pubkey_hex: ownSpendPub }
   ]
 
+  const { proveTransferV2 } = await import("~lib/prover")
   const { nullifiers, output_commitments, proof } = await proveTransferV2(
     root,
     NATIVE_ASSET_HEX,
@@ -139,6 +146,29 @@ export async function transfer(
   }
   const { request_id } = (await res.json()) as { request_id: string }
 
+  // The ingress returns a queue ticket, not a settlement: it accepts the request
+  // before the proof is verified and the quorum settles it. Mutating the ledger
+  // here marked both inputs spent and booked a change note whose commitment had
+  // never landed. When settlement then failed the user saw real, still-spendable
+  // notes disappear and a phantom change note accumulated that could never be
+  // spent — corrupted in both directions with no way back. Wait for the change
+  // commitment to appear in the tree first, exactly as `transactFlow` does
+  // (paraloom-core#792).
+  const changeCommitment = output_commitments[1]
+  const settled = opts.confirmSettled
+    ? await opts.confirmSettled()
+    : await confirmCommitmentInTree(
+        opts.fetchLeaves ?? (() => fetchLeavesForCommitment(changeCommitment)),
+        changeCommitment,
+        opts.settleTimeoutMs ?? SETTLE_TIMEOUT_MS,
+        opts.settlePollMs ?? SETTLE_POLL_MS
+      )
+
+  if (!settled) {
+    // Nothing is mutated. The caller keeps its inputs and retries or reports.
+    return { requestId: request_id, changeCommitment, settled: false }
+  }
+
   // Mark the spent inputs and store the change note locally (the recipient
   // discovers their output by scanning). A deposit note is identified by its
   // signature, a discovered transfer note by its commitment.
@@ -150,7 +180,6 @@ export async function transfer(
       await markNoteSpentByCommitment(account, note.commitment)
     }
   }
-  const changeCommitment = output_commitments[1]
   await addDiscoveredNote(account, {
     amount: change.toString(),
     blinding: outBlind1,
@@ -162,5 +191,88 @@ export async function transfer(
     source: "transfer"
   })
 
-  return { requestId: request_id, changeCommitment }
+  return { requestId: request_id, changeCommitment, settled: true }
+}
+
+/// Fetch both Merkle paths and require them to prove against one root.
+///
+/// The proof verifies against a single `root`, so a pair drawn from two
+/// different roots cannot both be valid. The previous loop overwrote `root` with
+/// whichever response arrived last and submitted mixed-root paths: a deposit or
+/// transact landing between the two HTTP calls produced a proof the circuit
+/// rejects, after the request had already been queued. Retry while the tree
+/// moves; a tree that never stabilises is an error, not something to paper over.
+export async function fetchProofInputsMatchingRoot(
+  inputs: [ShieldedNote, ShieldedNote],
+  spendPrivkeyHex: string,
+  maxAttempts = 3,
+  /// Injectable seams. The wasm prover cannot load under a plain Node test
+  /// runner, so the commitment computation and the path fetch are parameters
+  /// rather than module-level calls.
+  deps: {
+    noteCommitment?: (
+      amount: bigint,
+      privkeyHex: string,
+      blinding: string,
+      assetId: string
+    ) => Promise<string>
+    fetchPath?: (commitment: string) => Promise<MerklePathResponse>
+  } = {}
+): Promise<{
+  root: string
+  proofInputs: Array<{
+    amount: number
+    blinding_hex: string
+    privkey_hex: string
+    path_hex: string[]
+    indices: boolean[]
+  }>
+}> {
+  const commitmentOf =
+    deps.noteCommitment ??
+    (async (amount: bigint, privkeyHex: string, blinding: string, assetId: string) => {
+      const { noteCommitmentV2 } = await import("~lib/prover")
+      return noteCommitmentV2(amount, privkeyHex, blinding, assetId)
+    })
+  const readPath = deps.fetchPath ?? fetchPath
+  let lastRoots: string[] = []
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const proofInputs = []
+    const roots: string[] = []
+    for (const note of inputs) {
+      const commitment = await commitmentOf(
+        BigInt(note.amount),
+        spendPrivkeyHex,
+        note.blinding,
+        note.assetId
+      )
+      const pathRes = await readPath(commitment)
+      roots.push(pathRes.root)
+      proofInputs.push({
+        amount: Number(note.amount),
+        blinding_hex: note.blinding,
+        privkey_hex: spendPrivkeyHex,
+        path_hex: pathRes.path,
+        indices: pathRes.indices
+      })
+    }
+    if (roots.every((r) => r === roots[0])) {
+      return { root: roots[0], proofInputs }
+    }
+    lastRoots = roots
+  }
+  throw new Error(
+    `Merkle root moved between input paths after ${maxAttempts} attempts; ` +
+      `refusing to submit a mixed-root proof (${lastRoots.join(" vs ")})`
+  )
+}
+
+/// Poll the tree for one commitment. Kept separate from `fetchPath` because the
+/// settlement check wants the leaf list, not a single membership path.
+async function fetchLeavesForCommitment(commitment: string): Promise<LeafRef[]> {
+  const res = await fetch(`${PATH_SERVER_URL}/merkle/path/${commitment}`)
+  if (res.status === 404) return []
+  if (!res.ok) throw new Error(`Path server failed (${res.status})`)
+  const body = (await res.json()) as { leaves?: LeafRef[] }
+  return body.leaves ?? []
 }

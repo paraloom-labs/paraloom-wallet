@@ -9,7 +9,6 @@ import * as nacl from "tweetnacl"
 // Circuit v3 (#350): the address carries the circom-Poseidon spend pubkey the
 // v3 note commitments bind to. Addresses derived before the v3 cutover used
 // the old sponge Poseidon and died with the pool reset.
-import { v3NotePubkey as deriveSpendPub } from "~lib/prover"
 
 // scrypt parameters for password-based key derivation.
 // N=2^15 / r=8 / p=1 → ~100ms in-popup, 32 MiB memory-hard work factor.
@@ -70,6 +69,10 @@ export async function deriveShieldedAddress(
   spendPrivkey: Uint8Array
 ): Promise<string> {
   const boxHex = Buffer.from(boxPublicKey).toString("hex")
+  // Lazy: `~lib/prover` loads the wasm module at import time, and this is its
+  // only consumer in this file. A module-scope import made every function here
+  // unloadable under a plain Node test runner.
+  const { v3NotePubkey: deriveSpendPub } = await import("~lib/prover")
   const spendHex = await deriveSpendPub(Buffer.from(spendPrivkey).toString("hex"))
   const body = `${boxHex}${spendHex}`
   return `paraloom1${withChecksum(body)}`

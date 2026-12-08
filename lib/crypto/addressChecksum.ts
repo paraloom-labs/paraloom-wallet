@@ -12,7 +12,22 @@ export const SHIELDED_CHECKSUM_HEX = 8
 // 8-hex checksum over the 64 raw payload bytes (box || spend): the first 4 bytes
 // of their SHA-256, Bitcoin-style. 32 bits, so a random corruption slips through
 // only ~1 in 4 billion.
+/// True when `bodyHex` is exactly 128 hex characters.
+///
+/// `Buffer.from(x, "hex")` silently truncates at the first non-hex character and
+/// accepts odd lengths, so `withChecksum` used to mint a checksum over a
+/// different byte string than the caller passed in — an address that validates
+/// but encodes something else.
+export function isWellFormedBody(bodyHex: string): boolean {
+  return new RegExp(`^[0-9a-fA-F]{${SHIELDED_BODY_HEX}}$`).test(bodyHex)
+}
+
 export function shieldedChecksum(bodyHex: string): string {
+  if (!isWellFormedBody(bodyHex)) {
+    throw new Error(
+      `shielded body must be ${SHIELDED_BODY_HEX} hex characters, got ${bodyHex.length}`
+    )
+  }
   const bytes = Uint8Array.from(Buffer.from(bodyHex, "hex"))
   return Buffer.from(sha256(bytes).slice(0, 4)).toString("hex")
 }
@@ -32,10 +47,34 @@ export function parseShieldedAddress(addr: string): string | null {
   const rest = addr.slice("paraloom1".length)
   if (rest.length !== SHIELDED_BODY_HEX + SHIELDED_CHECKSUM_HEX) return null
   if (!/^[0-9a-fA-F]+$/.test(rest)) return null
-  const body = rest.slice(0, SHIELDED_BODY_HEX)
+  const body = rest.slice(0, SHIELDED_BODY_HEX).toLowerCase()
   const csum = rest.slice(SHIELDED_BODY_HEX).toLowerCase()
   if (shieldedChecksum(body) !== csum) return null
+  // A valid checksum only proves the bytes are intact, not that they describe a
+  // spendable address. Each rejection below is a way to pass the checksum and
+  // still burn funds: `isValidShieldedAddress` gates every send.
+  if (!hasSpendableKeys(body)) return null
   return body
+}
+
+const ZERO_KEY = "0".repeat(64)
+
+/// Reject degenerate key pairs in a 128-hex body.
+///
+/// - all-zero box key: a low-order X25519 point, so the ephemeral Diffie-Hellman
+///   shared secret collapses and the note is readable by anyone
+/// - all-zero spend key: no Poseidon preimage exists, so the prover and the
+///   on-chain verifier both reject it — the note can never be spent
+/// - `boxPub === spendPub`: the same 32 bytes used as both an X25519 encryption
+///   key and a Poseidon spend authority across two unrelated primitives
+///
+/// All three pass the checksum, because a checksum only detects corruption.
+function hasSpendableKeys(bodyHex: string): boolean {
+  const box = bodyHex.slice(0, 64)
+  const spend = bodyHex.slice(64, 128)
+  if (box === ZERO_KEY || spend === ZERO_KEY) return false
+  if (box === spend) return false
+  return true
 }
 
 export function isValidShieldedAddress(addr: string): boolean {

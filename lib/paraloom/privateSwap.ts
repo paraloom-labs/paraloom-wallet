@@ -194,12 +194,14 @@ async function executeSwapLeg(
   connection: Connection,
   fresh: Keypair,
   outputMint: string,
-  swapLamports: bigint
+  swapLamports: bigint,
+  inputMint: string = "SOL"
 ): Promise<{ swapSignature: string; outAmount: number }> {
   const { out_amount, swap_transaction } = await routeSwap(
     fresh.publicKey.toBase58(),
     outputMint,
-    swapLamports
+    swapLamports,
+    inputMint
   )
   const tx = VersionedTransaction.deserialize(
     Uint8Array.from(Buffer.from(swap_transaction, "base64"))
@@ -502,6 +504,7 @@ export async function privateSwapFromToken(
   // Persist the fresh key up front — the gas SOL, the withdrawn token, and the
   // swapped output all live at this address and are spendable only with this key.
   await saveSwapOutput({
+    inputMint: params.inputMint,
     freshAddress: fresh.publicKey.toBase58(),
     freshSecretKeyHex: Buffer.from(fresh.secretKey).toString("hex"),
     outputMint: params.outputMint,
@@ -592,6 +595,7 @@ export async function privateSwapFromToken(
   })
 
   await saveSwapOutput({
+    inputMint: params.inputMint,
     freshAddress: fresh.publicKey.toBase58(),
     freshSecretKeyHex: Buffer.from(fresh.secretKey).toString("hex"),
     outputMint: params.outputMint,
@@ -665,22 +669,33 @@ export async function resumeSwapAtFreshAddress(
   freshSecretKeyHex: string,
   outputMint: string,
   reshield: boolean,
-  onReshielded?: (note: ReshieldedNote) => Promise<void>
+  onReshielded?: (note: ReshieldedNote) => Promise<void>,
+  inputMint: string = "SOL",
+  inputAmount?: bigint
 ): Promise<ResumeSwapResult> {
   const fresh = Keypair.fromSecretKey(
     Uint8Array.from(Buffer.from(freshSecretKeyHex, "hex"))
   )
-  const funded = BigInt(await connection.getBalance(fresh.publicKey))
-  const swapLamports = funded - SWAP_OVERHEAD_LAMPORTS
-  if (swapLamports <= 0n) {
-    throw new Error("fresh address balance is below the swap overhead reserve")
+  let swapLamports: bigint
+  if (inputMint === "SOL") {
+    const funded = BigInt(await connection.getBalance(fresh.publicKey))
+    swapLamports = funded - SWAP_OVERHEAD_LAMPORTS
+    if (swapLamports <= 0n) {
+      throw new Error("fresh address balance is below the swap overhead reserve")
+    }
+  } else {
+    if (inputAmount === undefined || inputAmount <= 0n) {
+      throw new Error("input amount must be > 0 for token swaps")
+    }
+    swapLamports = inputAmount
   }
 
   const { swapSignature, outAmount } = await executeSwapLeg(
     connection,
     fresh,
     outputMint,
-    swapLamports
+    swapLamports,
+    inputMint
   )
 
   let reshielded: ReshieldedNote | undefined

@@ -36,12 +36,12 @@ type NotesByAccount = Record<string, ShieldedNote[]>
 
 async function readAll(): Promise<NotesByAccount> {
   const session = await loadSession();
-  return (session?.notes as NotesByAccount) ?? {};
+  return ((session as any)?.notes as NotesByAccount) ?? {};
 }
 
 async function writeAll(all: NotesByAccount): Promise<void> {
   const session = await loadSession() || {} as any;
-  session.notes = all;
+  (session as any).notes = all;
   await saveSession(session);
 }
 

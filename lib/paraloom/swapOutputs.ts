@@ -9,6 +9,8 @@ export interface SwapOutput {
   freshAddress: string
   /** Secret key (hex) of the fresh address — needed to move the token later. */
   freshSecretKeyHex: string
+  /** Input mint (base58) or SOL. Missing means SOL (legacy). */
+  inputMint?: string
   /** Output mint (base58) or "SOL". */
   outputMint: string
   /** Output amount the route reported, in the out mint's base units. */
@@ -33,18 +35,18 @@ const KEY = "paraloom_swap_outputs"
 // to one row.
 export async function saveSwapOutput(output: SwapOutput): Promise<void> {
   const session = await loadSession();
-  const current = (session?.swapOutputs as SwapOutput[]) ?? [];
+  const current = ((session as any)?.swapOutputs as SwapOutput[]) ?? [];
   const i = current.findIndex((o) => o.freshAddress === output.freshAddress)
   if (i >= 0) current[i] = { ...current[i], ...output }
   else current.push(output)
-  const session = await loadSession() || {} as any;
-  session.swapOutputs = current;
-  await saveSession(session);
+  const sess = await loadSession() || {} as any;
+  sess.swapOutputs = current;
+  await saveSession(sess);
 }
 
 export async function listSwapOutputs(): Promise<SwapOutput[]> {
   const session = await loadSession();
-  return (session?.swapOutputs as SwapOutput[]) ?? [];
+  return ((session as any)?.swapOutputs as SwapOutput[]) ?? [];
 }
 
 // Drop a swap row by its fresh address. Used to clear a stale "pending" row the
@@ -53,9 +55,9 @@ export async function listSwapOutputs(): Promise<SwapOutput[]> {
 // this only removes the misleading Activity entry, never any money.
 export async function dismissSwapOutput(freshAddress: string): Promise<void> {
   const session = await loadSession();
-  const current = (session?.swapOutputs as SwapOutput[]) ?? [];
+  const current = ((session as any)?.swapOutputs as SwapOutput[]) ?? [];
   const next = current.filter((o) => o.freshAddress !== freshAddress)
-  const session = await loadSession() || {} as any;
-  session.swapOutputs = next;
-  await saveSession(session);
+  const sess = await loadSession() || {} as any;
+  sess.swapOutputs = next;
+  await saveSession(sess);
 }

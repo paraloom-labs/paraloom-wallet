@@ -1,4 +1,5 @@
-import { useState, useMemo } from "react"
+import { useState, useMemo, useEffect, useRef } from "react"
+import { wordlists } from "bip39"
 import {
   deriveKeypairFromSeed,
   encryptWallet,
@@ -26,7 +27,13 @@ function pickRandom(count: number, max: number): number[] {
 
 // Pick N decoy words that are NOT in the correct answers
 function pickDecoys(correctWord: string, allWords: string[], count: number): string[] {
-  const others = allWords.filter(w => w !== correctWord)
+  const others = Array.from(new Set(allWords.filter(w => w !== correctWord)))
+  while (others.length < count) {
+    const randomWord = wordlists.english[Math.floor(Math.random() * wordlists.english.length)]
+    if (randomWord !== correctWord && !others.includes(randomWord)) {
+      others.push(randomWord)
+    }
+  }
   for (let i = others.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [others[i], others[j]] = [others[j], others[i]]
@@ -47,6 +54,11 @@ export function Onboarding({ onComplete }: OnboardingProps) {
   const [verifyError, setVerifyError] = useState("")
   const [activeQuestionIdx, setActiveQuestionIdx] = useState(0)
   const { unlock, addAccount, setSeedPhrase: setSeedPhraseStore } = useWalletStore()
+
+  const timers = useRef<ReturnType<typeof setTimeout>[]>([])
+  useEffect(() => {
+    return () => timers.current.forEach(clearTimeout)
+  }, [])
 
   const words = seedPhrase ? seedPhrase.split(" ") : []
 
@@ -96,14 +108,14 @@ export function Onboarding({ onComplete }: OnboardingProps) {
       const answeredCount = Object.keys(newAnswers).length
       if (answeredCount >= hiddenIndices.length) {
         // All correct — auto-advance to password after brief delay
-        setTimeout(() => setCreateStep(3), 600)
+        timers.current.push(setTimeout(() => setCreateStep(3), 600))
       } else {
         // Move to next unanswered question
         const nextIdx = hiddenIndices.findIndex(
           (idx) => !newAnswers[idx]
         )
         if (nextIdx !== -1) {
-          setTimeout(() => setActiveQuestionIdx(nextIdx), 300)
+          timers.current.push(setTimeout(() => setActiveQuestionIdx(nextIdx), 300))
         }
       }
     } else {

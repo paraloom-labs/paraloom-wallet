@@ -366,13 +366,12 @@ export function Home({ onLock }: HomeProps) {
 
   async function handleDeposit() {
     if (!wallet) return
-    const sol = Number(depositAmount)
-    if (!sol || sol <= 0) {
+    const lamports = parseSolInputToLamports(depositAmount)
+    if (!lamports) {
       showToast("Enter a valid amount", "error")
       return
     }
-    const lamports = BigInt(Math.round(sol * 1e9))
-    if (lamports > solBalance) {
+    if (lamports > solBalance - 5000n) {
       showToast("Amount exceeds your SOL balance", "error")
       return
     }
@@ -408,12 +407,12 @@ export function Home({ onLock }: HomeProps) {
       showToast("Invalid Solana address", "error")
       return
     }
-    const amt = Number(withdrawAmount)
-    if (!amt || amt <= 0) {
+    const lamports = parseSolInputToLamports(withdrawAmount)
+    if (!lamports) {
       showToast("Enter an amount to withdraw", "error")
       return
     }
-    const lamports = BigInt(Math.round(amt * 1e9))
+    const amt = Number(lamports) / 1e9
     // Pick up to 2 spendable notes covering the amount; the wallet returns the
     // change as a new note, so the user withdraws a chosen amount instead of one
     // whole note. A single withdraw settles at most 2 notes.
@@ -487,12 +486,11 @@ export function Home({ onLock }: HomeProps) {
       showToast("Cannot transfer to your own address", "error")
       return
     }
-    const sol = parseFloat(transferAmount)
-    if (!Number.isFinite(sol) || sol <= 0) {
+    const amount = parseSolInputToLamports(transferAmount)
+    if (!amount) {
       showToast("Enter a valid amount", "error")
       return
     }
-    const amount = BigInt(Math.round(sol * 1e9))
 
     // Circuit v3 (#350): spend 1 or 2 notes; change comes back as a new note
     // (audit #16), so partial amounts work from a single note.

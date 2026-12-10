@@ -25,18 +25,22 @@ export async function confirmCommitmentInTree(
   pollMs: number,
   deps: ConfirmDeps = {}
 ): Promise<boolean> {
+  if (!/^[0-9a-fA-F]{64}$/.test(commitmentHex)) return false
+  const targetHex = commitmentHex.toLowerCase()
   const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
   const now = deps.now ?? (() => Date.now())
   const deadline = now() + timeoutMs
+  const safePollMs = Math.max(pollMs, 100)
   for (;;) {
     try {
       const leaves = await fetchLeaves()
-      if (leaves.some((l) => l.commitmentHex === commitmentHex)) return true
+      if (leaves.some((l) => l.commitmentHex.toLowerCase() === targetHex)) return true
     } catch {
       // A transient RPC error mid-rebuild is not a settlement failure — keep
       // polling until the deadline rather than declaring the spend unsettled.
     }
-    if (now() >= deadline) return false
-    await sleep(pollMs)
+    const currentTime = now()
+    if (currentTime >= deadline) return false
+    await sleep(Math.min(safePollMs, deadline - currentTime))
   }
 }

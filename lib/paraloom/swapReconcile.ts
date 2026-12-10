@@ -60,7 +60,27 @@ export async function reconcileSwapOutputs(
       }
 
       let tokenAmount = 0n
-      if (solLamports <= RESUME_MIN_LAMPORTS && !isNativeSolOutput(o.outputMint)) {
+      let inputTokenAmount = 0n
+      const isTokenInput = !!o.inputMint && !isNativeSolOutput(o.inputMint)
+
+      if (isTokenInput) {
+        try {
+          const accts = await connection.getParsedTokenAccountsByOwner(freshPub, {
+            mint: new PublicKey(o.inputMint!)
+          })
+          inputTokenAmount = accts.value.reduce(
+            (s, a) =>
+              s +
+              BigInt(
+                (a.account.data as { parsed: { info: { tokenAmount: { amount: string } } } })
+                  .parsed.info.tokenAmount.amount
+              ),
+            0n
+          )
+        } catch {}
+      }
+
+      if ((!isTokenInput && solLamports <= RESUME_MIN_LAMPORTS || isTokenInput) && !isNativeSolOutput(o.outputMint)) {
         try {
           const accts = await connection.getParsedTokenAccountsByOwner(freshPub, {
             mint: new PublicKey(o.outputMint)
@@ -83,7 +103,9 @@ export async function reconcileSwapOutputs(
         hasSignature: false,
         ageMs: now - o.createdAt,
         solLamports,
-        tokenAmount
+        tokenAmount,
+        inputTokenAmount,
+        isTokenInput
       })
 
       // A "SOL" output means this was a token -> SOL swap (or its stranded gas
@@ -103,7 +125,9 @@ export async function reconcileSwapOutputs(
             o.freshSecretKeyHex,
             o.outputMint,
             o.reshield ?? false,
-            (note) => persistReshieldedNote(shieldedAddress, note)
+            (note) => persistReshieldedNote(shieldedAddress, note),
+            o.inputMint || "SOL",
+            inputTokenAmount
           )
           await saveSwapOutput({
             ...o,

@@ -89,7 +89,7 @@ function depositInstructionData(
   randomness: Uint8Array
 ): Buffer {
   const data = new Uint8Array(8 + 8 + 32 + 32)
-  data.set(DEPOSIT_DISCRIMINATOR, 0)
+  data.set(DEPOSIT_NOTE_DISCRIMINATOR, 0)
   new DataView(data.buffer).setBigUint64(8, amountLamports, true)
   data.set(recipient, 16)
   data.set(randomness, 48)
@@ -107,6 +107,7 @@ export function buildDepositInstruction(
     keys: [
       { pubkey: bridgeStatePda(), isSigner: false, isWritable: true },
       { pubkey: bridgeVaultPda(), isSigner: false, isWritable: true },
+      { pubkey: merkleTreePda(), isSigner: false, isWritable: true },
       { pubkey: depositor, isSigner: true, isWritable: true },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false }
     ],

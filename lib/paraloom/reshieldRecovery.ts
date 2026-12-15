@@ -57,7 +57,13 @@ export async function recoverReshields(
 
       // Case A: the deposit already landed — recover its note (blinding) from
       // the on-chain instruction so the balance is visible and spendable.
-      const rec = await recoverReshieldedNote(connection, o.freshAddress)
+      // The scan pages back to the swap signature, so dust sent to the fresh
+      // address cannot push the deposit out of a fixed-size window (#1832).
+      const { note: rec, complete } = await recoverReshieldedNote(
+        connection,
+        o.freshAddress,
+        o.swapSignature
+      )
       if (rec) {
         await persistReshieldedNote(shieldedAddress, {
           assetId: await assetIdForMint(mintHex),
@@ -72,8 +78,22 @@ export async function recoverReshields(
         continue
       }
 
-      // Case B: the deposit never ran but the token is still at the fresh
-      // address — finish the re-shield now.
+      if (!complete) {
+        // The scan hit its cap before reaching the swap, so a landed deposit
+        // may still be undiscovered behind the dust. Do NOT fall through to
+        // Case B: depositing whatever remains at the fresh ATA (possibly
+        // attacker dust of the output mint) would set reshieldRecovered and
+        // close recovery permanently with the real note still hidden.
+        // Leave the flag unset so the next open retries the scan.
+        console.log(
+          `[paraloom] reshield scan incomplete at ${o.freshAddress}; leaving recovery open`
+        )
+        continue
+      }
+
+      // Case B: the scan positively reached the swap with no deposit, so the
+      // deposit never ran but the token is still at the fresh address —
+      // finish the re-shield now.
       const fresh = Keypair.fromSecretKey(
         Uint8Array.from(Buffer.from(o.freshSecretKeyHex, "hex"))
       )

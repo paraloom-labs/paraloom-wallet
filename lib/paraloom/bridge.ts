@@ -24,6 +24,7 @@ import {
   RPC_URLS,
   TOKEN_PROGRAM_ID
 } from "./constants"
+import { scanSignaturesForReshield } from "./reshieldScan"
 
 export type Network = "mainnet-beta" | "devnet"
 
@@ -445,47 +446,71 @@ function bytesStartWith(a: Uint8Array, prefix: Uint8Array): boolean {
   return true
 }
 
+export interface RecoveredReshieldNote {
+  amount: string
+  blindingHex: string
+  signature: string
+}
+
 /** Recover the re-shield note (amount + blinding) from the fresh address's
- *  on-chain `deposit_note_spl` transaction, or null if none is found. Layout:
- *  disc(8) | amount u64 LE (8) | pubkey(32) | blinding(32). */
+ *  on-chain `deposit_note_spl` transaction. Layout:
+ *  disc(8) | amount u64 LE (8) | pubkey(32) | blinding(32).
+ *
+ *  The signature history is paged with `before` (see reshieldScan.ts), not
+ *  truncated to the newest 12: the fresh address is public, so 12 dust
+ *  transfers used to push a landed deposit out of the recovery window
+ *  permanently (paraloom-core#1832). `stopAtSignature` is the swap that
+ *  created the output — the deposit is necessarily newer, so reaching it
+ *  bounds the scan. `complete` is false when the scan cap cut the search
+ *  short; then `note: null` does NOT prove no deposit landed, and the
+ *  caller must not close recovery on that basis. */
 export async function recoverReshieldedNote(
   connection: Connection,
-  freshAddress: string
-): Promise<{ amount: string; blindingHex: string; signature: string } | null> {
+  freshAddress: string,
+  stopAtSignature?: string
+): Promise<{ note: RecoveredReshieldNote | null; complete: boolean }> {
   const pk = new PublicKey(freshAddress)
-  const sigs = await connection.getSignaturesForAddress(pk, { limit: 12 })
-  for (const s of sigs) {
-    const tx = await connection.getTransaction(s.signature, {
-      maxSupportedTransactionVersion: 0
-    })
-    if (!tx || tx.meta?.err) continue
-    const msg = tx.transaction.message as unknown as {
-      staticAccountKeys?: PublicKey[]
-      accountKeys?: PublicKey[]
-      compiledInstructions?: { programIdIndex: number; data: Uint8Array }[]
-      instructions?: { programIdIndex: number; data: string }[]
-    }
-    const keys = msg.staticAccountKeys ?? msg.accountKeys ?? []
-    const ixs = msg.compiledInstructions ?? msg.instructions ?? []
-    for (const ix of ixs) {
-      const prog = keys[ix.programIdIndex]
-      if (!prog || prog.toBase58() !== programId.toBase58()) continue
-      const data =
-        typeof (ix as { data: unknown }).data === "string"
-          ? base58Decode((ix as { data: string }).data)
-          : Uint8Array.from((ix as { data: Uint8Array }).data)
-      if (data.length < 80 || !bytesStartWith(data, DEPOSIT_NOTE_SPL_DISCRIMINATOR)) {
-        continue
+  const { found, complete } = await scanSignaturesForReshield<RecoveredReshieldNote>(
+    (before, limit) =>
+      connection.getSignaturesForAddress(pk, {
+        limit,
+        ...(before ? { before } : {})
+      }),
+    async (signature) => {
+      const tx = await connection.getTransaction(signature, {
+        maxSupportedTransactionVersion: 0
+      })
+      if (!tx || tx.meta?.err) return null
+      const msg = tx.transaction.message as unknown as {
+        staticAccountKeys?: PublicKey[]
+        accountKeys?: PublicKey[]
+        compiledInstructions?: { programIdIndex: number; data: Uint8Array }[]
+        instructions?: { programIdIndex: number; data: string }[]
       }
-      const dv = new DataView(data.buffer, data.byteOffset, data.byteLength)
-      const amount = dv.getBigUint64(8, true)
-      const blinding = data.slice(48, 80)
-      return {
-        amount: amount.toString(),
-        blindingHex: Buffer.from(blinding).toString("hex"),
-        signature: s.signature
+      const keys = msg.staticAccountKeys ?? msg.accountKeys ?? []
+      const ixs = msg.compiledInstructions ?? msg.instructions ?? []
+      for (const ix of ixs) {
+        const prog = keys[ix.programIdIndex]
+        if (!prog || prog.toBase58() !== programId.toBase58()) continue
+        const data =
+          typeof (ix as { data: unknown }).data === "string"
+            ? base58Decode((ix as { data: string }).data)
+            : Uint8Array.from((ix as { data: Uint8Array }).data)
+        if (data.length < 80 || !bytesStartWith(data, DEPOSIT_NOTE_SPL_DISCRIMINATOR)) {
+          continue
+        }
+        const dv = new DataView(data.buffer, data.byteOffset, data.byteLength)
+        const amount = dv.getBigUint64(8, true)
+        const blinding = data.slice(48, 80)
+        return {
+          amount: amount.toString(),
+          blindingHex: Buffer.from(blinding).toString("hex"),
+          signature
+        }
       }
-    }
-  }
-  return null
+      return null
+    },
+    { stopAtSignature }
+  )
+  return { note: found, complete }
 }

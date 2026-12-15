@@ -18,6 +18,7 @@ import {
 } from "@solana/web3.js"
 
 import { confirmBySignatureStatus } from "./bridge"
+import { serializeTransactIngressBody } from "./exactJson"
 import {
   BRIDGE_STATE_SEED,
   BRIDGE_VAULT_SEED,
@@ -290,22 +291,25 @@ export async function submitTransact(
   mintHex?: string
 ): Promise<TransactSubmission> {
   const bundle = JSON.parse(proofBundleJson)
-  const body: Record<string, unknown> = {
-    recipient: recipientHex,
+  // `ext_amount` is written as an exact decimal JSON number, never via
+  // Number(): a full withdrawal above 2^53 base units would otherwise
+  // round on submit just as it did in the prover (paraloom-core#1831).
+  const body = serializeTransactIngressBody({
+    recipientHex,
     nullifiers: bundle.nullifiers,
-    output_commitments: bundle.output_commitments,
-    root: rootHex,
-    ext_amount: Number(extAmount),
+    outputCommitments: bundle.output_commitments,
+    rootHex,
+    extAmount,
     proof: bundle.proof,
-    ciphertexts
-  }
-  if (mintHex) body.mint = mintHex
+    ciphertexts,
+    mintHex
+  })
   const headers: Record<string, string> = { "Content-Type": "application/json" }
   if (ingressToken) headers["Authorization"] = `Bearer ${ingressToken}`
   const res = await fetch(`${TRANSACT_INGRESS_URL}/transact/submit`, {
     method: "POST",
     headers,
-    body: JSON.stringify(body)
+    body
   })
   if (!res.ok) {
     throw new Error(`transact ingress rejected: ${res.status} ${await res.text()}`)

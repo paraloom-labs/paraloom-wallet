@@ -14,6 +14,10 @@ import init, {
   v3_note_commitment_asset,
   v3_note_pubkey
 } from "./paraloom_prover_wasm.js"
+import {
+  serializeTransactInputs,
+  serializeTransactOutputs
+} from "../paraloom/exactJson"
 import wasmUrl from "url:./paraloom_prover_wasm_bg.wasm"
 import keyUrl from "url:./withdraw_v2_proving.key"
 import transferKeyUrl from "url:./transfer_v2_proving.key"
@@ -236,22 +240,11 @@ export async function proveTransact(
   outputs: [TransactProofOutput, TransactProofOutput]
 ): Promise<string> {
   const pk = await ensureTransactReady()
-  const inputsJson = JSON.stringify(
-    inputs.map((i) => ({
-      amount: Number(i.amount),
-      privkey_hex: i.privkeyHex,
-      blinding_hex: i.blindingHex,
-      leaf_index: i.leafIndex,
-      path_hex: i.pathHex
-    }))
-  )
-  const outputsJson = JSON.stringify(
-    outputs.map((o) => ({
-      amount: Number(o.amount),
-      pubkey_hex: o.pubkeyHex,
-      blinding_hex: o.blindingHex
-    }))
-  )
+  // Amounts go in as exact decimal JSON numbers, never via Number():
+  // above 2^53 that rounds, and the prover would commit to an amount
+  // that is not the on-chain leaf (paraloom-core#1831).
+  const inputsJson = serializeTransactInputs(inputs)
+  const outputsJson = serializeTransactOutputs(outputs)
   return prove_transact(
     pk,
     rootHex,

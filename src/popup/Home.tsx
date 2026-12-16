@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react"
 import { createPortal } from "react-dom"
 import { setLockState, updateAccounts, clearWallet, getNetwork, setNetwork as saveNetwork, getAutoLockMinutes, setAutoLockMinutes } from "~lib/storage/secure"
+import { enforceUnlockedSession } from "~lib/storage/lockGuard"
 import { clearSession } from "~lib/storage/session"
 import { getApprovedOrigins, removeApprovedOrigin } from "~lib/storage/connections"
 import { useWalletStore } from "~lib/store/walletStore"
@@ -366,6 +367,10 @@ export function Home({ onLock }: HomeProps) {
 
   async function handleDeposit() {
     if (!wallet) return
+    if (!(await enforceUnlockedSession())) {
+      onLock()
+      return
+    }
     const sol = Number(depositAmount)
     if (!sol || sol <= 0) {
       showToast("Enter a valid amount", "error")
@@ -400,6 +405,10 @@ export function Home({ onLock }: HomeProps) {
 
   async function handleWithdraw() {
     if (!wallet) return
+    if (!(await enforceUnlockedSession())) {
+      onLock()
+      return
+    }
     const target = withdrawAddress.trim() || solanaAddress(wallet.publicKey)
     let targetBytes: Uint8Array
     try {
@@ -473,6 +482,10 @@ export function Home({ onLock }: HomeProps) {
 
   async function handleTransfer() {
     if (!wallet) return
+    if (!(await enforceUnlockedSession())) {
+      onLock()
+      return
+    }
     const to = transferAddress.trim()
     // A v2 shielded address is `paraloom1` + box(64 hex) + spend(64 hex) + an
     // 8-hex checksum. Validate the checksum, not just the length: without it a

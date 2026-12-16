@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
 import { createRoot } from "react-dom/client"
+import { enforceUnlockedSession, subscribeToLockChanges } from "~lib/storage/lockGuard"
 import { getStoredWallet, isWalletLocked, setLockState } from "~lib/storage/secure"
 import { loadSession } from "~lib/storage/session"
 import { useWalletStore } from "~lib/store/walletStore"
@@ -42,6 +43,50 @@ function Popup() {
       void checkWalletState().catch(() => setLoading(false))
     })
   }, [])
+
+  // Keep an already-open popup window in sync with background auto-lock (#337):
+  // 1. React immediately when background sets `locked: true` or clears session.
+  // 2. Refresh idle activity on user interaction (throttled) so active popup
+  //    sessions stay alive while idle ones lock on schedule.
+  // 3. Periodically enforce the idle deadline even if the MV3 service worker
+  //    alarm has not fired yet.
+  useEffect(() => {
+    if (locked || !hasWallet) return
+
+    const handleLocked = () => {
+      setPending(null)
+      setPendingSwap(null)
+      setLocked(true)
+    }
+
+    const unsubscribe = subscribeToLockChanges(handleLocked)
+
+    let lastPing = 0
+    const bumpActivity = () => {
+      const now = Date.now()
+      if (now - lastPing < 15_000) return
+      lastPing = now
+      void sendMessage({ type: "ACTIVITY" }).catch(() => {})
+    }
+
+    window.addEventListener("pointerdown", bumpActivity, { passive: true })
+    window.addEventListener("keydown", bumpActivity, { passive: true })
+
+    const timer = window.setInterval(() => {
+      void enforceUnlockedSession(Date.now(), false)
+        .then((ok) => {
+          if (!ok) handleLocked()
+        })
+        .catch(() => {})
+    }, 15_000)
+
+    return () => {
+      unsubscribe()
+      window.removeEventListener("pointerdown", bumpActivity)
+      window.removeEventListener("keydown", bumpActivity)
+      window.clearInterval(timer)
+    }
+  }, [locked, hasWallet])
 
   async function initWallet() {
     const wallet = await getStoredWallet()

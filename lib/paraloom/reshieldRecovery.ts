@@ -57,7 +57,11 @@ export async function recoverReshields(
 
       // Case A: the deposit already landed — recover its note (blinding) from
       // the on-chain instruction so the balance is visible and spendable.
-      const rec = await recoverReshieldedNote(connection, o.freshAddress)
+      // Anchor pagination at `o.swapSignature` so dust transfers pushed in front
+      // of the deposit cannot hide it (paraloom-core#1832).
+      const rec = await recoverReshieldedNote(connection, o.freshAddress, {
+        untilSignature: o.swapSignature
+      })
       if (rec) {
         await persistReshieldedNote(shieldedAddress, {
           assetId: await assetIdForMint(mintHex),

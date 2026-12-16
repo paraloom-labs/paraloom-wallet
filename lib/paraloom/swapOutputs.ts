@@ -12,9 +12,13 @@ export interface SwapOutput {
   outputMint: string
   /** Output amount the route reported, in the out mint's base units. */
   outAmount: number
-  /** The swap transaction signature. Empty until the swap leg completes; a
-   *  non-empty value marks the swap done (used to find resumable strands). */
+  /** The submitted swap transaction signature. A non-empty value means the
+   *  transaction was SENT, not that it landed: see swapConfirmed. */
   swapSignature: string
+  /** True only after waitForSwapConfirmation() observed the swap confirmed.
+   *  `false` means "submitted, outcome unknown"; `undefined` is a legacy row
+   *  written before this field existed (its signature was the done marker). */
+  swapConfirmed?: boolean
   /** Whether the user asked to re-shield the bought token (a round trip). Saved
    *  so a resumed/recovered swap honors the original intent. */
   reshield?: boolean
@@ -42,6 +46,19 @@ export async function saveSwapOutput(output: SwapOutput): Promise<void> {
 export async function listSwapOutputs(): Promise<SwapOutput[]> {
   const stored = await chrome.storage.local.get(KEY)
   return (stored[KEY] as SwapOutput[]) ?? []
+}
+
+// Mark a submitted swap as confirmed without touching createdAt or the key.
+export async function markSwapOutputConfirmed(
+  freshAddress: string,
+  swapSignature: string
+): Promise<void> {
+  const stored = await chrome.storage.local.get(KEY)
+  const current = (stored[KEY] as SwapOutput[]) ?? []
+  const next = current.map((o) =>
+    o.freshAddress === freshAddress ? { ...o, swapSignature, swapConfirmed: true } : o
+  )
+  await chrome.storage.local.set({ [KEY]: next })
 }
 
 // Drop a swap row by its fresh address. Used to clear a stale "pending" row the

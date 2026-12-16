@@ -946,7 +946,14 @@ export function Home({ onLock }: HomeProps) {
                         {g.items.map((e, i) => {
                           if (e.kind === "buy") {
                             const s = e.s
-                            const done = s.outAmount > 0 && !!s.swapSignature
+                            // A submitted signature is not a completed swap:
+                            // new rows carry an explicit confirmation flag.
+                            // Legacy rows (undefined) keep the old meaning.
+                            const done =
+                              s.swapConfirmed === true ||
+                              (s.swapConfirmed === undefined &&
+                                s.outAmount > 0 &&
+                                !!s.swapSignature)
                             const isSolOut =
                               s.outputMint === "SOL" || s.outputMint === WSOL_MINT
                             const sym = isSolOut

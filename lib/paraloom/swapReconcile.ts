@@ -23,11 +23,12 @@ import { Connection, PublicKey } from "@solana/web3.js"
 import { isNativeSolOutput, resumeSwapAtFreshAddress } from "./privateSwap"
 import { persistReshieldedNote } from "./reshieldRecovery"
 import {
+  classifySignature,
   classifyStrand,
   RESUME_GRACE_MS,
   RESUME_MIN_LAMPORTS
 } from "./swapReconcileClassify"
-import { listSwapOutputs, saveSwapOutput } from "./swapOutputs"
+import { listSwapOutputs, markSwapOutputConfirmed, saveSwapOutput } from "./swapOutputs"
 
 export { classifyStrand, RESUME_GRACE_MS, RESUME_MIN_LAMPORTS }
 export type { StrandAction } from "./swapReconcileClassify"
@@ -48,8 +49,44 @@ export async function reconcileSwapOutputs(
     const outputs = await listSwapOutputs()
     const now = Date.now()
     for (const o of outputs) {
-      if (o.swapSignature) continue
-      if (now - o.createdAt < RESUME_GRACE_MS) continue
+      // A signature only proves the transaction was SUBMITTED. Check the chain
+      // before treating the row as done, and recover when it never landed.
+      if (o.swapSignature) {
+        let signatureState: "confirmed" | "pending" | "failed" | "unknown" = "unknown"
+        if (o.swapConfirmed === false) {
+          try {
+            const status = await connection.getSignatureStatus(o.swapSignature, {
+              searchTransactionHistory: true
+            })
+            if (status?.value) {
+              signatureState = status.value.err
+                ? "failed"
+                : status.value.confirmationStatus === "confirmed" ||
+                    status.value.confirmationStatus === "finalized"
+                  ? "confirmed"
+                  : "pending"
+            }
+          } catch {
+            continue // RPC blip: retry on the next open rather than guess
+          }
+        }
+        const verdict = classifySignature({
+          swapConfirmed: o.swapConfirmed,
+          signatureState,
+          ageMs: now - o.createdAt
+        })
+        if (verdict === "skip") continue
+        if (verdict === "done") {
+          if (o.swapConfirmed === false && signatureState === "confirmed") {
+            await markSwapOutputConfirmed(o.freshAddress, o.swapSignature)
+            resolved++
+          }
+          continue
+        }
+        // verdict === "recover": fall through to the balance-based recovery.
+      } else if (now - o.createdAt < RESUME_GRACE_MS) {
+        continue
+      }
 
       const freshPub = new PublicKey(o.freshAddress)
       let solLamports = 0n

@@ -24,6 +24,28 @@ export function isNativeSolOutput(mint: string): boolean {
 
 export type StrandAction = "skip" | "resume" | "landed" | "unresolved"
 
+export type SignatureVerdict = "done" | "pending" | "recover" | "skip"
+
+/// Decide what a submitted swap signature means.
+///  - done:    confirmed on-chain, or a legacy row (no swapConfirmed field) where
+///             the signature was historically the completion marker.
+///  - pending: submitted and still inside the grace window or still in flight.
+///  - recover: submitted, unconfirmed after the grace window, and failed or never
+///             seen on-chain -> let the balance-based recovery path decide.
+///  - skip:    nothing to do for this row right now.
+export function classifySignature(args: {
+  swapConfirmed: boolean | undefined
+  signatureState: "confirmed" | "pending" | "failed" | "unknown"
+  ageMs: number
+}): SignatureVerdict {
+  if (args.swapConfirmed === undefined) return "done"
+  if (args.swapConfirmed) return "done"
+  if (args.ageMs < RESUME_GRACE_MS) return "skip"
+  if (args.signatureState === "confirmed") return "done"
+  if (args.signatureState === "pending") return "skip"
+  return "recover"
+}
+
 /// Decide what to do with a stranded swap row from its on-chain footprint.
 ///  - skip:       already recorded, or still inside the in-flight grace window.
 ///  - resume:     the fresh address holds swappable SOL → finish the swap leg.

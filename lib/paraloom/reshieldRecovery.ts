@@ -15,6 +15,7 @@ import { addNote } from "~lib/paraloom/notes"
 import type { ReshieldedNote } from "~lib/paraloom/privateSwap"
 import { listSwapOutputs, saveSwapOutput } from "~lib/paraloom/swapOutputs"
 import { assetIdForMint } from "~lib/prover"
+import { type LockManagerLike, withRecoveryLock } from "~lib/paraloom/recoveryLock"
 
 // Persist a re-shielded SPL note against the wallet's shielded account. Called
 // the instant a deposit is submitted (via the privateSwap onReshielded callback,
@@ -43,6 +44,20 @@ export async function persistReshieldedNote(
 // makes them appear. Idempotent (addNote dedupes; the reshieldRecovered flag
 // skips settled ones) so it is safe to run on every popup open / connect.
 export async function recoverReshields(
+  connection: Connection,
+  shieldedAddress: string,
+  locks?: LockManagerLike
+): Promise<number> {
+  // One recovery at a time across the popup and the service worker (#1779):
+  // two overlapping runs read the same fresh-address balance and deposit twice.
+  return withRecoveryLock(
+    () => recoverReshieldsUnlocked(connection, shieldedAddress),
+    0,
+    locks
+  )
+}
+
+async function recoverReshieldsUnlocked(
   connection: Connection,
   shieldedAddress: string
 ): Promise<number> {

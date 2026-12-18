@@ -1,5 +1,6 @@
 import { useState } from "react"
 import logoImg from "data-base64:~/../assets/icon.png"
+import { destinationText } from "~lib/paraloom/swapDestination"
 
 interface SwapParams {
   outputMint: string
@@ -103,9 +104,7 @@ export function SwapApprove({ id, origin, params, onResolved }: SwapApproveProps
         </strong>{" "}
         from your shielded balance, exits to a fresh unlinkable address, and swaps
         to <strong>{tokenLabel(params.outputMint)}</strong> there.{" "}
-        {params.reshield
-          ? "The result is re-shielded back into your Paraloom balance."
-          : "The result stays at that address (it is not re-shielded)."}{" "}
+        {destinationText(params)}{" "}
         Only approve swaps you started.
       </p>
       <div className="connect-actions">
